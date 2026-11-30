@@ -8,6 +8,26 @@ private final class ClipboardHistoryRowView: NSTableRowView {
     }
 }
 
+private final class ClipboardHistoryTableView: NSTableView {
+    var allowsInteraction = true
+    override var acceptsFirstResponder: Bool { allowsInteraction && super.acceptsFirstResponder }
+
+    override func mouseDown(with event: NSEvent) {
+        if allowsInteraction { super.mouseDown(with: event) }
+    }
+}
+
+private final class PinboardTextEditor: NSTextView {
+    private let editUndoManager = UndoManager()
+    override var undoManager: UndoManager? { editUndoManager }
+
+    override func writeSelection(to pasteboard: NSPasteboard, types: [NSPasteboard.PasteboardType]) -> Bool {
+        guard selectedRange().length > 0 else { return false }
+        let selection = (string as NSString).substring(with: selectedRange())
+        return ClipboardPasteboardWriter.write(.text(plain: selection, rtf: nil, html: nil), style: .plain, to: pasteboard)
+    }
+}
+
 struct ClipboardPasteKeyState {
     private var pendingReverseStyle: Bool?
 
@@ -53,7 +73,7 @@ struct ClipboardPaneKeyState {
 }
 
 @MainActor
-final class ClipboardHistoryPanelController: NSObject, NSTableViewDataSource, NSTableViewDelegate, NSSearchFieldDelegate, NSWindowDelegate {
+final class ClipboardHistoryPanelController: NSObject, NSTableViewDataSource, NSTableViewDelegate, NSSearchFieldDelegate, NSWindowDelegate, NSTextViewDelegate {
     private static let textRowCharacterLimit = 200
     private static let textPreviewCharacterLimit = 20_000
     private static let backgroundSearchThreshold = 1_000_000
@@ -74,6 +94,13 @@ final class ClipboardHistoryPanelController: NSObject, NSTableViewDataSource, NS
     typealias LibrarySnapshot = ClipboardLibrarySnapshot
     enum Pane: Int { case history, pinned }
     private struct PaneState { var query: String; var filter: Int; var selection: UUID?; var scroll: NSPoint }
+    private struct PinDraft {
+        let route: ClipboardLibraryRouter.Route
+        let source: ClipboardLibraryStore.PinEditSource
+        var text: String
+        var sourceMissing = false
+        var committedID: UUID?
+    }
     private(set) var pane: Pane = .history
     private var paneStates = [Pane: PaneState]()
     private var library = LibrarySnapshot(entries: [], historyOrder: [], pinnedOrder: [])
@@ -81,6 +108,15 @@ final class ClipboardHistoryPanelController: NSObject, NSTableViewDataSource, NS
     private let onOpenSettings: (() -> Void)?
     private let scopeControl = NSSegmentedControl()
     private let pinButton = NSButton()
+    private let editButton = NSButton()
+    private let cancelEditButton = NSButton()
+    private let saveEditButton = NSButton()
+    private let pinEditor = PinboardTextEditor()
+    private var footerTrailing: NSLayoutConstraint?
+    private var editStore: ClipboardLibraryHandle?
+    private var pinDraft: PinDraft?
+    private var editingPin = false
+    private var pinEditingAvailable = true
     private var displaySession = UUID()
     private var pendingMutation: UUID?
     private var mutationError: String?
@@ -94,7 +130,7 @@ final class ClipboardHistoryPanelController: NSObject, NSTableViewDataSource, NS
     private let searchField = NSSearchField()
     private let contentFilter = NSSegmentedControl()
     private let listScroll = NSScrollView()
-    private let tableView = NSTableView()
+    private let tableView = ClipboardHistoryTableView()
     private let textPreview = NSTextView()
     private let textScroll = NSScrollView()
     private let imagePreview = NSImageView()
@@ -148,7 +184,11 @@ final class ClipboardHistoryPanelController: NSObject, NSTableViewDataSource, NS
 
     func setPreviousAttempt(_ message: String?) { pasteError = message; updateErrorLabel() }
     private func updateErrorLabel() {
-        let messages = [pasteError, mutationError].compactMap { $0 }
+        let accountMessage = !pinEditingAvailable && pane == .pinned
+            ? text("Pin editing is paused until the iCloud account is confirmed.") : nil
+        let missingSourceMessage = editingPin && pinDraft?.sourceMissing == true
+            ? text("The original is no longer pinned.") : nil
+        let messages = [pasteError, mutationError ?? missingSourceMessage ?? accountMessage].compactMap { $0 }
         previousAttempt.stringValue = messages.joined(separator: "\n")
         previousAttempt.toolTip = previousAttempt.stringValue
         previousAttempt.isHidden = messages.isEmpty
@@ -194,11 +234,13 @@ final class ClipboardHistoryPanelController: NSObject, NSTableViewDataSource, NS
             : .preserving(selectedEntry?.id, tableView.selectedRow)
         if pendingScroll == nil { pendingScroll = listScroll.contentView.bounds.origin }
         library = snapshot; self.latestCopyTooLarge = latestCopyTooLarge; loadPaneEntries()
+        refreshDraftSource()
         applyFilter(selection: selection)
     }
 
     @discardableResult
     func switchPane(_ next: Pane) -> Bool {
+        guard !editingPin else { scopeControl.selectedSegment = pane.rawValue; return false }
         guard next != pane else { return true }
         let responder = panel.firstResponder
         let editor = responder as? NSTextView
@@ -219,6 +261,7 @@ final class ClipboardHistoryPanelController: NSObject, NSTableViewDataSource, NS
                                     selection: currentID, scroll: pendingScroll ?? listScroll.contentView.bounds.origin)
         searchGeneration &+= 1; searchTask?.cancel(); searchTask = nil; pasteKeyState.reset()
         pane = next; scopeControl.selectedSegment = next.rawValue
+        if !pinEditingAvailable { updateErrorLabel() }
         let state = paneStates[next]
         searchField.stringValue = state?.query ?? ""; contentFilter.selectedSegment = state?.filter ?? 0
         searchField.isEnabled = !imagesOnly; loadPaneEntries()
@@ -241,6 +284,7 @@ final class ClipboardHistoryPanelController: NSObject, NSTableViewDataSource, NS
         displayID: UInt32?,
         pasteFormattedByDefault: Bool,
         latestCopyTooLarge: Bool,
+        editStore: ClipboardLibraryHandle? = nil,
         onPaste: @escaping (ClipboardHistoryEntry, ClipboardTextPasteStyle) -> Void,
         onSetPinned: @escaping (UUID, Bool, @escaping (Result<LibrarySnapshot, Error>) -> Void) -> Void,
         onDeleteHistory: @escaping (UUID, @escaping (Result<LibrarySnapshot, Error>) -> Void) -> Void,
@@ -249,6 +293,8 @@ final class ClipboardHistoryPanelController: NSObject, NSTableViewDataSource, NS
         guard valid(snapshot) else {
             close(restorePreviousApp: false); onPasteInvalidSnapshot(); return false
         }
+        if pinDraft?.route != editStore?.route { discardPinDraft() }
+        self.editStore = editStore
         displaySession = UUID(); pendingMutation = nil; mutationError = nil; pendingScroll = nil; inFlightSelection = nil
         pane = .history; paneStates = [:]; scopeControl.selectedSegment = 0
         self.pasteFormattedByDefault = pasteFormattedByDefault
@@ -287,6 +333,8 @@ final class ClipboardHistoryPanelController: NSObject, NSTableViewDataSource, NS
     private func onPasteInvalidSnapshot() { library = .init(entries: [], historyOrder: [], pinnedOrder: []); entries = []; filtered = []; onPaste = nil; onCancel = nil; onSetPinned = nil; onDeleteHistory = nil; pasteKeyState.reset(); paneKeyState.reset() }
 
     func close(restorePreviousApp: Bool = true) {
+        hidePinEditor()
+        editStore = nil
         searchGeneration &+= 1
         searchTask?.cancel()
         searchTask = nil
@@ -297,6 +345,237 @@ final class ClipboardHistoryPanelController: NSObject, NSTableViewDataSource, NS
         displaySession = UUID(); paneKeyState.reset(); pasteKeyState.reset()
         panel.orderOut(nil)
         cancel?(restorePreviousApp)
+    }
+
+    func setPinEditingAvailable(_ available: Bool) {
+        pinEditingAvailable = available
+        updateErrorLabel()
+        updatePreview()
+    }
+
+    func discardPinDraft() {
+        pinDraft = nil
+        hidePinEditor()
+    }
+
+    private func hidePinEditor() {
+        guard editingPin else { return }
+        if !pinEditor.hasMarkedText() { pinDraft?.text = pinEditor.string }
+        editingPin = false
+        textScroll.documentView = textPreview
+        pinEditor.string = ""
+        pinEditor.undoManager?.removeAllActions()
+        pasteKeyState.reset()
+        paneKeyState.reset()
+        updatePreview()
+    }
+
+    func textDidChange(_ notification: Notification) {
+        if editingPin, !pinEditor.hasMarkedText() { pinDraft?.text = pinEditor.string }
+    }
+
+    private func updateEditControls() {
+        let selectedText: Bool
+        if let selectedEntry, case .text = selectedEntry.content { selectedText = true }
+        else { selectedText = false }
+        editButton.title = text(pinDraft == nil ? "Edit content" : "Resume editing")
+        editButton.isHidden = editingPin || editStore == nil || (pinDraft == nil && (pane != .pinned || !selectedText))
+        editButton.isEnabled = pinEditingAvailable && pendingMutation == nil
+        scopeControl.isEnabled = !editingPin
+        contentFilter.isEnabled = !editingPin
+        tableView.allowsInteraction = !editingPin
+        searchField.isEnabled = !editingPin && !imagesOnly
+        saveEditButton.isHidden = !editingPin
+        cancelEditButton.isHidden = !editingPin
+
+        if editingPin, let draft = pinDraft {
+            let committed = draft.committedID != nil
+            pinEditor.isEditable = !committed
+            saveEditButton.isEnabled = committed || !draft.sourceMissing
+            cancelEditButton.title = text(committed ? "Close" : "Cancel")
+            if committed {
+                saveEditButton.title = text("Refresh list")
+            } else if case .text(_, let rtf, let html) = draft.source.entry.content, rtf != nil || html != nil {
+                saveEditButton.title = text("Save as plain text")
+            } else {
+                saveEditButton.title = text("Save")
+            }
+        }
+
+        let trailing = editingPin ? cancelEditButton : editButton.isHidden ? pinButton : editButton
+        if footerTrailing?.secondItem !== trailing {
+            footerTrailing?.isActive = false
+            footerTrailing = footer.trailingAnchor.constraint(lessThanOrEqualTo: trailing.leadingAnchor, constant: -12)
+            footerTrailing?.isActive = true
+        }
+    }
+
+    @objc private func openPinEditor(_ sender: NSButton) {
+        guard !editingPin, pinEditingAvailable, pendingMutation == nil, let editStore else { return }
+        do {
+            let resuming = pinDraft != nil
+            if pinDraft == nil {
+                guard pane == .pinned, let entry = selectedEntry else { return }
+                let source = try editStore.pinEditSource(entry.id)
+                guard case .text(let original, _, _) = source.entry.content else { return }
+                pinDraft = PinDraft(route: editStore.route, source: source, text: original)
+            }
+            guard let draft = pinDraft, draft.route == editStore.route, switchPane(.pinned) else { return }
+            if resuming, let entry = entries.first(where: { $0.id == draft.source.entry.id }) {
+                revealEditedPin(entry)
+            }
+            pasteKeyState.reset()
+            paneKeyState.reset()
+            editingPin = true
+            pinEditor.frame = textScroll.contentView.bounds
+            pinEditor.autoresizingMask = [.width]
+            pinEditor.minSize = NSSize(width: 0, height: pinEditor.frame.height)
+            pinEditor.string = draft.text
+            pinEditor.setSelectedRange(NSRange(location: 0, length: 0))
+            textScroll.documentView = pinEditor
+            mutationError = draft.committedID == nil ? nil : text("Saved. The list could not be refreshed.")
+            refreshDraftSource()
+            updateErrorLabel()
+            updatePreview()
+            if editingPin { panel.makeFirstResponder(pinEditor) }
+        } catch {
+            showPinEditError(error)
+        }
+    }
+
+    private func refreshDraftSource() {
+        guard editingPin, let draft = pinDraft, draft.committedID == nil, !draft.sourceMissing, let editStore else { return }
+        do {
+            if try !editStore.isPinEditCurrent(draft.source) {
+                showPinEditError(ClipboardLibraryStore.StoreError.pinChanged)
+            }
+        } catch ClipboardLibraryStore.StoreError.staleRoute {
+            discardPinDraft()
+            close(restorePreviousApp: false)
+        } catch {
+            // A failed read does not prove the original was removed.
+        }
+    }
+
+    private func finishComposition() -> Bool {
+        guard pinEditor.hasMarkedText() else { return true }
+        if panel.makeFirstResponder(nil), !pinEditor.hasMarkedText() { return true }
+        panel.makeFirstResponder(pinEditor)
+        return false
+    }
+
+    private func movePinEditFocus(backward: Bool) {
+        var controls: [NSView] = [pinEditor, cancelEditButton]
+        if saveEditButton.isEnabled { controls.append(saveEditButton) }
+        let current = controls.firstIndex { $0 === panel.firstResponder }
+        let next = current.map { ($0 + (backward ? controls.count - 1 : 1)) % controls.count }
+            ?? (backward ? controls.count - 1 : 0)
+        panel.makeFirstResponder(controls[next])
+    }
+
+    private func handlePinEditorShortcut(_ event: NSEvent) -> Bool {
+        guard panel.firstResponder === pinEditor else { return false }
+        let modifiers = event.modifierFlags.intersection([.command, .option, .shift, .control])
+        switch (event.charactersIgnoringModifiers?.lowercased(), modifiers) {
+        case ("a", .command): pinEditor.selectAll(nil)
+        case ("c", .command): pinEditor.copy(nil)
+        case ("x", .command) where pinEditor.isEditable: pinEditor.cut(nil)
+        case ("v", .command) where pinEditor.isEditable: pinEditor.paste(nil)
+        case ("z", .command) where pinEditor.isEditable: pinEditor.undoManager?.undo()
+        case ("z", [.command, .shift]) where pinEditor.isEditable: pinEditor.undoManager?.redo()
+        default: return false
+        }
+        return true
+    }
+
+    @objc private func cancelPinEdit(_ sender: NSButton) {
+        guard editingPin, finishComposition() else { return }
+        let needsRefresh = pinDraft?.committedID != nil
+        mutationError = nil
+        discardPinDraft()
+        if needsRefresh {
+            close()
+        } else {
+            updateErrorLabel()
+            updatePreview()
+            panel.makeFirstResponder(imagesOnly ? contentFilter : searchField)
+        }
+    }
+
+    @objc private func savePinEdit(_ sender: NSButton) {
+        guard editingPin, pinEditingAvailable, let draft = pinDraft,
+              !draft.sourceMissing, let editStore, finishComposition() else { return }
+        do {
+            if let id = draft.committedID {
+                finishPinSave(id: id, snapshot: try editStore.pinEditSnapshot())
+                return
+            }
+            let value = pinEditor.string
+            pinDraft?.text = value
+            switch try editStore.replacePin(draft.source, with: value) {
+            case .unchanged:
+                cancelPinEdit(cancelEditButton)
+            case .committed(let id, let snapshot):
+                pinDraft?.committedID = id
+                if let snapshot {
+                    finishPinSave(id: id, snapshot: snapshot)
+                } else {
+                    showPinEditError(nil)
+                }
+            }
+        } catch ClipboardLibraryStore.StoreError.staleRoute {
+            discardPinDraft()
+            close(restorePreviousApp: false)
+        } catch {
+            showPinEditError(error)
+        }
+    }
+
+    private func finishPinSave(id: UUID, snapshot: LibrarySnapshot) {
+        guard valid(snapshot) else { showPinEditError(nil); return }
+        let edited = snapshot.pinnedOrder.contains(id) ? snapshot.entries.first { $0.id == id } : nil
+        mutationError = edited == nil ? text("The edited item is no longer pinned.") : nil
+        discardPinDraft()
+        library = snapshot
+        loadPaneEntries()
+        updateErrorLabel()
+        if let edited { revealEditedPin(edited) }
+        else { applyFilter(selection: .none) }
+        panel.makeFirstResponder(imagesOnly ? contentFilter : searchField)
+    }
+
+    private func revealEditedPin(_ entry: ClipboardHistoryEntry) {
+        if imagesOnly { contentFilter.selectedSegment = 0 }
+        let query = effectiveQuery
+        if !query.isEmpty,
+           case .text(let plain, _, _) = entry.content, !plain.localizedCaseInsensitiveContains(query) {
+            searchField.stringValue = ""
+        }
+        applyFilter(selection: .id(entry.id))
+    }
+
+    private func showPinEditError(_ error: Error?) {
+        let message: String
+        if pinDraft?.committedID != nil {
+            message = "Saved. The list could not be refreshed."
+        } else {
+            switch error as? ClipboardLibraryStore.StoreError {
+            case .pinChanged:
+                pinDraft?.sourceMissing = true
+                message = "The original is no longer pinned."
+            case .duplicatePin:
+                message = "This text is already pinned."
+            case .emptyPinText:
+                message = "Enter some text before saving."
+            case .pinLimit:
+                message = "This edit exceeds the pinboard size limit."
+            default:
+                message = "Could not save the edited text."
+            }
+        }
+        mutationError = text(message)
+        updateErrorLabel()
+        updatePreview()
     }
 
     func numberOfRows(in tableView: NSTableView) -> Int { filtered.count }
@@ -361,10 +640,12 @@ final class ClipboardHistoryPanelController: NSObject, NSTableViewDataSource, NS
     }
 
     func controlTextDidChange(_ obj: Notification) {
+        guard !editingPin else { return }
         applyFilter(selection: defaultSearchSelection(), debounce: true)
     }
 
     @objc private func changeContentFilter(_ sender: NSSegmentedControl) {
+        guard !editingPin else { return }
         let selectedID = selectedEntry?.id
         panel.endEditing(for: searchField)
         pasteKeyState.reset()
@@ -469,6 +750,20 @@ final class ClipboardHistoryPanelController: NSObject, NSTableViewDataSource, NS
         textScroll.translatesAutoresizingMaskIntoConstraints = false
         root.addSubview(textScroll)
 
+        pinEditor.identifier = .init("clipboard.history.pinEditor")
+        pinEditor.setAccessibilityLabel(text("Pinned text"))
+        pinEditor.isRichText = false
+        pinEditor.isAutomaticQuoteSubstitutionEnabled = false
+        pinEditor.isAutomaticDashSubstitutionEnabled = false
+        pinEditor.allowsUndo = true
+        pinEditor.drawsBackground = false
+        pinEditor.font = textPreview.font
+        pinEditor.textContainerInset = textPreview.textContainerInset
+        pinEditor.isHorizontallyResizable = false
+        pinEditor.isVerticallyResizable = true
+        pinEditor.textContainer?.widthTracksTextView = true
+        pinEditor.delegate = self
+
         imagePreview.imageScaling = .scaleProportionallyUpOrDown
         imagePreview.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         imagePreview.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
@@ -519,6 +814,21 @@ final class ClipboardHistoryPanelController: NSObject, NSTableViewDataSource, NS
         pinButton.target = self; pinButton.action = #selector(changePin(_:))
         pinButton.translatesAutoresizingMaskIntoConstraints = false; root.addSubview(pinButton)
 
+        editButton.identifier = .init("clipboard.history.editPin")
+        editButton.action = #selector(openPinEditor(_:))
+        cancelEditButton.identifier = .init("clipboard.history.cancelPinEdit")
+        cancelEditButton.action = #selector(cancelPinEdit(_:))
+        saveEditButton.identifier = .init("clipboard.history.savePinEdit")
+        saveEditButton.action = #selector(savePinEdit(_:))
+        for button in [editButton, cancelEditButton, saveEditButton] {
+            button.target = self
+            button.controlSize = .small
+            button.setContentCompressionResistancePriority(.required, for: .horizontal)
+            button.translatesAutoresizingMaskIntoConstraints = false
+            button.isHidden = true
+            root.addSubview(button)
+        }
+
         NSLayoutConstraint.activate([
             searchField.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 12),
             searchField.trailingAnchor.constraint(equalTo: contentFilter.leadingAnchor, constant: -12),
@@ -563,14 +873,20 @@ final class ClipboardHistoryPanelController: NSObject, NSTableViewDataSource, NS
             previousAttemptHeight,
             footerSeparator.heightAnchor.constraint(equalToConstant: 1),
             footer.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 12),
-            footer.trailingAnchor.constraint(lessThanOrEqualTo: pinButton.leadingAnchor, constant: -12),
             footer.bottomAnchor.constraint(equalTo: root.safeAreaLayoutGuide.bottomAnchor, constant: -12),
             footer.heightAnchor.constraint(equalToConstant: 18),
             pinButton.trailingAnchor.constraint(equalTo: deleteButton.leadingAnchor, constant: -8),
             pinButton.centerYAnchor.constraint(equalTo: footer.centerYAnchor),
             deleteButton.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -12),
-            deleteButton.centerYAnchor.constraint(equalTo: footer.centerYAnchor)
+            deleteButton.centerYAnchor.constraint(equalTo: footer.centerYAnchor),
+            editButton.trailingAnchor.constraint(equalTo: pinButton.leadingAnchor, constant: -8),
+            editButton.centerYAnchor.constraint(equalTo: footer.centerYAnchor),
+            saveEditButton.trailingAnchor.constraint(equalTo: deleteButton.trailingAnchor),
+            saveEditButton.centerYAnchor.constraint(equalTo: footer.centerYAnchor),
+            cancelEditButton.trailingAnchor.constraint(equalTo: saveEditButton.leadingAnchor, constant: -8),
+            cancelEditButton.centerYAnchor.constraint(equalTo: footer.centerYAnchor)
         ])
+        updateEditControls()
     }
 
     private func applyFilter(selection: SelectionTarget, debounce: Bool = false) {
@@ -669,6 +985,22 @@ final class ClipboardHistoryPanelController: NSObject, NSTableViewDataSource, NS
     }
 
     private func updatePreview() {
+        updateEditControls()
+        if editingPin, let draft = pinDraft {
+            pinButton.isHidden = true
+            deleteButton.isHidden = true
+            imagePreview.isHidden = true
+            emptyStateLabel.isHidden = true
+            textScroll.isHidden = false
+            if case .text(_, let rtf, let html) = draft.source.entry.content, rtf != nil || html != nil,
+               draft.committedID == nil {
+                footer.stringValue = text("Text formatting will be removed.")
+            } else {
+                footer.stringValue = ""
+            }
+            return
+        }
+        pinButton.isHidden = false
         guard filtered.indices.contains(tableView.selectedRow) else {
             deleteButton.isEnabled = false; pinButton.isEnabled = false; deleteButton.isHidden = pane == .pinned
             footer.stringValue = ""
@@ -714,11 +1046,31 @@ final class ClipboardHistoryPanelController: NSObject, NSTableViewDataSource, NS
         if event.type == .keyDown, event.charactersIgnoringModifiers == ",",
            event.modifierFlags.intersection([.command, .shift, .control, .option]) == .command,
            let onOpenSettings {
-            if !event.isARepeat {
+            if !event.isARepeat, !editingPin || finishComposition() {
                 close(restorePreviousApp: false)
                 onOpenSettings()
             }
             return nil
+        }
+        if editingPin {
+            guard event.type == .keyDown, !pinEditor.hasMarkedText() else { return event }
+            if handlePinEditorShortcut(event) { return nil }
+            if event.keyCode == 49,
+               let button = panel.firstResponder as? NSButton, button === cancelEditButton || button === saveEditButton,
+               event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty {
+                if !event.isARepeat, button.isEnabled { button.performClick(nil) }
+                return nil
+            }
+            if event.keyCode == 53 {
+                cancelPinEdit(cancelEditButton)
+                return nil
+            }
+            if event.keyCode == 48,
+               event.modifierFlags.intersection([.command, .control, .option]).isEmpty {
+                movePinEditFocus(backward: event.modifierFlags.contains(.shift))
+                return nil
+            }
+            return event
         }
         let command = paneKeyState.handle(event)
         if let target = command.pane, !switchPane(target) { paneKeyState.reject(event.keyCode); return event }
@@ -755,16 +1107,17 @@ final class ClipboardHistoryPanelController: NSObject, NSTableViewDataSource, NS
     }
 
     @objc private func doubleClick(_ sender: NSTableView) {
+        guard !editingPin else { return }
         pasteKeyState.reset()
         paste(reverseStyle: false)
     }
 
     @objc private func deleteSelected(_ sender: NSButton) {
-        guard pane == .history, let entry = selectedEntry, let action = onDeleteHistory else { return }
+        guard !editingPin, pane == .history, let entry = selectedEntry, let action = onDeleteHistory else { return }
         mutate { completion in action(entry.id, completion) }
     }
     @objc private func changePin(_ sender: NSButton) {
-        guard let entry = selectedEntry, let action = onSetPinned else { return }
+        guard !editingPin, let entry = selectedEntry, let action = onSetPinned else { return }
         let desired = !library.pinnedOrder.contains(entry.id)
         mutate { completion in action(entry.id, desired, completion) }
     }

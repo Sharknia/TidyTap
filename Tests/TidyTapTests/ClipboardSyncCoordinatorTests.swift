@@ -32,6 +32,7 @@ final class ClipboardSyncCoordinatorTests: XCTestCase {
         let account = Account(accountA); account.hold = true
         let mirror = Mirror(), route = try router()
         let sync = coordinator(route, account, mirror)
+        sync.onAccountRouteResolved = { _ in XCTFail("A superseded request cannot resolve the route") }
         let before = try route.currentRoute()
         sync.apply(enabled: true)
         for _ in 0..<100 where account.continuation == nil { await Task.yield() }
@@ -72,6 +73,18 @@ final class ClipboardSyncCoordinatorTests: XCTestCase {
         sync.apply(enabled: true); await sync.waitUntilSettled()
         XCTAssertEqual(try route.currentRoute().folder, a.folder)
         XCTAssertEqual(try route.withStore { try $0.entries().count }, 1)
+    }
+
+    func testResolvedEditRouteDistinguishesFirstClaimRetryAndAccountSwitch() async throws {
+        let route = try router(), mirror = Mirror(), account = Account(accountA)
+        let sync = coordinator(route, account, mirror)
+        var changes = [Bool]()
+        sync.onAccountRouteResolved = { changes.append($0) }
+        sync.apply(enabled: true); await sync.waitUntilSettled()
+        sync.apply(enabled: true); await sync.waitUntilSettled()
+        account.identifier = accountB
+        sync.apply(enabled: true); await sync.waitUntilSettled()
+        XCTAssertEqual(changes, [true, false, true])
     }
 
     func testStopFailureIsNotReportedAsPaused() async throws {
@@ -157,8 +170,11 @@ final class ClipboardSyncCoordinatorTests: XCTestCase {
         mirror.startError = NSError(domain: "start", code: 1)
         _ = try route.add(.text(plain: "local", rtf: nil, html: nil))
         let sync = coordinator(route, Account(accountA), mirror)
+        var didResolve = false
+        sync.onAccountRouteResolved = { _ in didResolve = true }
         sync.apply(enabled: true); await sync.waitUntilSettled()
         XCTAssertEqual(sync.state, .failed); XCTAssertTrue(sync.enabled)
+        XCTAssertTrue(didResolve)
         XCTAssertEqual(try route.withStore { try $0.entries().count }, 1)
     }
 

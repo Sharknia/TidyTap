@@ -21,6 +21,118 @@ final class ClipboardLibraryStoreTests: XCTestCase {
     }
     private func text(_ value: String) -> ClipboardCapturedContent { .text(plain: value, rtf: nil, html: nil) }
 
+    func testPinEditReplacesThePinAtItsOriginalPositionAndPreservesHistory() throws {
+        let library = try store(limit: 2)
+        let rich = ClipboardCapturedContent.text(plain: "Cafe\u{301}", rtf: Data("rich".utf8), html: nil)
+        let original = try library.add(rich, copiedAt: now)
+        try library.setPinned(original.id, pinned: true, at: now)
+        let later = try library.add(text("Later"), copiedAt: now.addingTimeInterval(10))
+        try library.setPinned(later.id, pinned: true, at: now.addingTimeInterval(10))
+        let source = try library.pinEditSource(original.id)
+        if case .unchanged = try library.replacePin(source, with: "Café") {} else {
+            XCTFail("Canonical equivalents should preserve the original formatting")
+        }
+        XCTAssertThrowsError(try library.replacePin(source, with: "Later")) {
+            XCTAssertEqual($0 as? ClipboardLibraryStore.StoreError, .duplicatePin)
+        }
+        XCTAssertThrowsError(try library.replacePin(source, with: " \n ")) {
+            XCTAssertEqual($0 as? ClipboardLibraryStore.StoreError, .emptyPinText)
+        }
+        XCTAssertThrowsError(try library.replacePin(source, with: String(repeating: "x", count: 4000))) {
+            XCTAssertEqual($0 as? ClipboardLibraryStore.StoreError, .pinLimit)
+        }
+        guard case .committed(let id, let snapshot) = try library.replacePin(source, with: " Café\n") else {
+            return XCTFail("Expected the edited pin to commit at capacity")
+        }
+        XCTAssertEqual(snapshot?.pinnedOrder, [later.id, id])
+        XCTAssertEqual(snapshot?.historyOrder, [later.id, original.id])
+        XCTAssertEqual(snapshot?.entries.first { $0.id == original.id }, original)
+        XCTAssertEqual(snapshot?.entries.first { $0.id == id }?.content, text(" Café\n"))
+        XCTAssertThrowsError(try library.replacePin(source, with: "stale retry")) {
+            XCTAssertEqual($0 as? ClipboardLibraryStore.StoreError, .pinChanged)
+        }
+    }
+
+    func testPinEditRejectsRepinnedOriginalAndStaleAccountGeneration() throws {
+        let router = try router()
+        let handle = try ClipboardLibraryHandle(router: router)
+        let entry = try handle.add(text("A"))
+        try handle.setPinned(entry.id, pinned: true)
+        let original = try handle.pinEditSource(entry.id)
+        try handle.setPinned(entry.id, pinned: false)
+        try handle.setPinned(entry.id, pinned: true)
+        XCTAssertFalse(try handle.isPinEditCurrent(original))
+        XCTAssertThrowsError(try handle.replacePin(original, with: "B")) {
+            XCTAssertEqual($0 as? ClipboardLibraryStore.StoreError, .pinChanged)
+        }
+        let repinned = try handle.pinEditSource(entry.id)
+        let assigned = try router.activateAccount(String(repeating: "a", count: 64))
+        XCTAssertEqual(assigned.folder, handle.route.folder)
+        XCTAssertThrowsError(try handle.replacePin(repinned, with: "C")) {
+            XCTAssertEqual($0 as? ClipboardLibraryStore.StoreError, .staleRoute)
+        }
+        XCTAssertEqual(try ClipboardLibraryHandle(router: router).snapshot().pinnedOrder, [entry.id])
+    }
+
+    func testPinEditReturnsCommittedWhenPermissionCheckFailsAfterSave() throws {
+        let router = try router()
+        let handle = try ClipboardLibraryHandle(router: router)
+        let entry = try handle.add(text("Original"))
+        try handle.setPinned(entry.id, pinned: true)
+        let source = try handle.pinEditSource(entry.id)
+        let obstruction = router.root.appendingPathComponent("local/permission-check-obstruction")
+        let observer = NotificationCenter.default.addObserver(
+            forName: .NSManagedObjectContextDidSave, object: nil, queue: nil
+        ) { _ in
+            try? FileManager.default.createSymbolicLink(at: obstruction, withDestinationURL: obstruction)
+        }
+        let result = Result { try handle.replacePin(source, with: "Replacement") }
+        NotificationCenter.default.removeObserver(observer)
+        guard case .committed(let id, nil) = try result.get() else {
+            return XCTFail("The database write succeeded before the permission check failed")
+        }
+        XCTAssertThrowsError(try handle.pinEditSnapshot())
+        try FileManager.default.removeItem(at: obstruction)
+        XCTAssertEqual(try handle.pinEditSnapshot().pinnedOrder, [id])
+        XCTAssertEqual(try handle.pinEditSnapshot().historyOrder, [entry.id])
+    }
+
+    func testPinEditRemovesObservedDuplicatesWhenAnOriginalReplicaSurvives() throws {
+        let library = try store()
+        let entry = try library.add(text("Original"), copiedAt: now)
+        try library.setPinned(entry.id, pinned: true, at: now)
+        let replica = NSPersistentContainer(name: "Replicas", managedObjectModel: ClipboardLibraryStore.managedObjectModel())
+        let description = NSPersistentStoreDescription(url: library.directory.appendingPathComponent(ClipboardLibraryStore.fileName))
+        description.shouldAddStoreAsynchronously = false
+        description.setOption(true as NSNumber, forKey: NSPersistentHistoryTrackingKey)
+        replica.persistentStoreDescriptions = [description]
+        var error: Error?
+        replica.loadPersistentStores { _, failure in error = failure }
+        if let error { throw error }
+        let context = replica.viewContext
+        let envelope = try PropertyListEncoder().encode(entry)
+        func addReplica() -> NSManagedObject {
+            let object = NSEntityDescription.insertNewObject(forEntityName: "LibraryPin", into: context)
+            object.setValue(entry.id, forKey: "id")
+            object.setValue(envelope, forKey: "payload")
+            object.setValue(now, forKey: "timestamp")
+            return object
+        }
+
+        let observed = addReplica()
+        try context.save()
+        let source = try library.pinEditSource(entry.id)
+        context.delete(observed)
+        _ = addReplica()
+        try context.save()
+        guard case .committed(let newID, _) = try library.replacePin(source, with: "Replacement") else {
+            return XCTFail("One of the original pin objects still exists")
+        }
+        context.reset()
+        let remaining = try context.fetch(NSFetchRequest<NSManagedObject>(entityName: "LibraryPin"))
+        XCTAssertEqual(remaining.compactMap { $0.value(forKey: "id") as? UUID }, [newID])
+    }
+
     func testPinSurvivesHistoryExpiryAndRemovalDoesNotReviveIt() throws {
         let library = try store()
         let a = try library.add(text("A"), copiedAt: now)

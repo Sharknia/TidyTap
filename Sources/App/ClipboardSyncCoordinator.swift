@@ -40,7 +40,7 @@ final class ClipboardSyncCoordinator {
     var needsOwnerLifetime: Bool { enabled || ownsMirror || pauseNeedsRetry }
     private(set) var state: State = .off { didSet { onStateChange?(state) } }
     var onStateChange: ((State) -> Void)?
-    var onAccountWillChange: (() -> Void)?
+    var onAccountRouteResolved: ((Bool) -> Void)?
     var onLibraryChange: (() -> Void)?
 
     init(router: ClipboardLibraryRouter, account: any ClipboardAccountProviding, transport: any ClipboardLibraryMirroring,
@@ -74,8 +74,9 @@ final class ClipboardSyncCoordinator {
             try preflight()
             let identifier = try await account.accountIdentifier()
             guard generation == request, self.enabled else { return }
-            onAccountWillChange?()
+            let oldRoute = try router.currentRoute()
             let route = try router.activateAccount(identifier)
+            onAccountRouteResolved?(route != oldRoute)
             let directory = try router.withStore(route: route) { store in
                 _ = try store.snapshot()
                 return store.directory

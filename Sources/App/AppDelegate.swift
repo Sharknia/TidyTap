@@ -37,6 +37,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, SPUUpdaterDelegate {
     private var feedbackHostTermination: DispatchWorkItem?
     private var pendingPermissionSettingsOpen: TidyTapPendingPermissionSettingsOpen?
     private var clipboardLibraryHandle: ClipboardLibraryHandle?
+    private var clipboardEditAccountPending = false
     private var clipboardHistoryPanel: ClipboardHistoryPanelController?
     private var clipboardPasteTarget: ClipboardPasteTarget?
     private var pendingClipboardPasteSessionID: UUID?
@@ -164,14 +165,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, SPUUpdaterDelegate {
             clipboardSyncCoordinator = coordinator
             coordinator.onStateChange = { [weak self] state in
                 if state == .syncing && !testing { NSApp.registerForRemoteNotifications() }
-                guard let self, let controller = self.windowController?.contentViewController as? SettingsViewController else { return }
+                guard let self else { return }
+                if state == .off { self.setClipboardEditAccountPending(false) }
+                guard let controller = self.windowController?.contentViewController as? SettingsViewController else { return }
                 controller.applyClipboardSync(enabled: preferences.readClipboardICloudSyncEnabled(), state: state,
                     pauseNeedsRetry: self.clipboardSyncCoordinator?.pauseNeedsRetry ?? false)
             }
-            coordinator.onAccountWillChange = { [weak self] in
-                self?.clipboardHistoryPanel?.close(restorePreviousApp: false)
-                self?.clipboardLibraryHandle = nil; self?.clipboardPasteTarget = nil
-                self?.pendingClipboardPasteSessionID = nil; self?.pendingClipboardPasteEntryID = nil
+            coordinator.onAccountRouteResolved = { [weak self] changed in
+                if changed { self?.closeClipboardForAccountChange() }
+                self?.setClipboardEditAccountPending(false)
             }
             coordinator.onLibraryChange = { [weak self] in
                 self?.clipboardHistoryChanged(Notification(name: TidyTapIPC.clipboardHistoryChanged))
@@ -185,13 +187,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, SPUUpdaterDelegate {
             clipboardAccountObserver = NotificationCenter.default.addObserver(forName: .CKAccountChanged,
                 object: nil, queue: nil) { [weak self] _ in
                     Task { @MainActor [weak self] in
-                        guard let self else { return }
+                        guard let self, let coordinator = self.clipboardSyncCoordinator else { return }
                         let prefs = TidyTapPreferencesStore(defaults: self.launchSmoke?.makePreferences())
-                        self.clipboardSyncCoordinator?.apply(enabled: prefs.readClipboardICloudSyncEnabled())
+                        let enabled = prefs.readClipboardICloudSyncEnabled()
+                        self.setClipboardEditAccountPending(enabled || coordinator.state != .off)
+                        self.closeClipboardForAccountChange()
+                        coordinator.apply(enabled: enabled)
                     }
                 }
             if preferences.readClipboardICloudSyncEnabled() { coordinator.apply(enabled: true) }
         } catch { }
+    }
+
+    private func setClipboardEditAccountPending(_ pending: Bool) {
+        clipboardEditAccountPending = pending
+        clipboardHistoryPanel?.setPinEditingAvailable(!pending)
+    }
+
+    private func closeClipboardForAccountChange() {
+        clipboardHistoryPanel?.discardPinDraft()
+        clipboardHistoryPanel?.close(restorePreviousApp: false)
+        clipboardLibraryHandle = nil
+        clipboardPasteTarget = nil
+        pendingClipboardPasteSessionID = nil
+        pendingClipboardPasteEntryID = nil
     }
 
     private func startSettingsSession() {
@@ -414,7 +433,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, SPUUpdaterDelegate {
         guard let panel = clipboardHistoryPanel, panel.isVisible, let store = clipboardLibraryHandle else { return }
         do {
             guard try store.router.currentRoute() == store.route else {
-                panel.close(restorePreviousApp: false); clipboardLibraryHandle = nil; return
+                closeClipboardForAccountChange()
+                return
             }
             let latestCopyTooLarge = store.oversizedCopyChangeCount().map { $0 == NSPasteboard.general.changeCount } ?? false
             panel.refreshPreservingSelection(try store.snapshot(), latestCopyTooLarge: latestCopyTooLarge)
@@ -459,6 +479,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, SPUUpdaterDelegate {
                 self?.startSettingsSession()
             })
             clipboardHistoryPanel = panel
+            panel.setPinEditingAvailable(!clipboardEditAccountPending)
             // Activating the history panel also raises other windows owned by
             // this app. Keep Settings out of the way until explicitly reopened.
             windowController?.window?.orderOut(nil)
@@ -469,6 +490,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, SPUUpdaterDelegate {
                 displayID: displayID,
                 pasteFormattedByDefault: preferences.readRequest().settings.pasteFormattedTextByDefault,
                 latestCopyTooLarge: latestCopyTooLarge,
+                editStore: store,
                 onPaste: { [weak self, weak panel] entry, style in
                     guard let self else { return }
                     let sessionID = self.clipboardPasteTarget?.sessionID ?? UUID()
