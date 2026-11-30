@@ -1,4 +1,5 @@
 import AppKit
+import CoreData
 import Darwin
 import TidyTapInputEngine
 import XCTest
@@ -28,6 +29,148 @@ final class SettingsViewControllerTests: XCTestCase {
         XCTAssertEqual(panel.searchQuery, "history"); XCTAssertEqual(panel.selectedEntry?.id, h.id)
         XCTAssertTrue(panel.switchPane(.pinned)); XCTAssertEqual(panel.searchQuery, "pin")
         XCTAssertTrue(panel.switchPane(.pinned)); XCTAssertEqual(panel.searchQuery, "pin")
+    }
+
+    func testPinEditorRestoresFullDraftAndSelectsSavedPlainText() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("tidytap-pin-edit-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let result = Result { try verifyPinEditor(in: root) }
+        try await Task.sleep(for: .milliseconds(200))
+        try result.get()
+    }
+
+    private func verifyPinEditor(in root: URL) throws {
+        let router = try ClipboardLibraryRouter(root: root.appendingPathComponent("library"),
+            legacyDirectory: root.appendingPathComponent("legacy"), retention: 600,
+            maximumEntries: 10, maximumBytes: 200_000, maximumItemBytes: 100_000)
+        let store = try ClipboardLibraryHandle(router: router)
+        let original = String(repeating: "긴 원문", count: 5_200)
+        let entry = try store.add(.text(plain: original, rtf: Data("rich".utf8), html: nil))
+        try store.setPinned(entry.id, pinned: true)
+        let panel = ClipboardHistoryPanelController()
+        defer { panel.close(restorePreviousApp: false) }
+        func show(_ handle: ClipboardLibraryHandle) throws {
+            XCTAssertTrue(panel.show(snapshot: try handle.snapshot(), displayID: nil, pasteFormattedByDefault: false,
+                latestCopyTooLarge: false, editStore: handle, onPaste: { _, _ in XCTFail("Editing must not paste") },
+                onSetPinned: { _, _, _ in XCTFail() }, onDeleteHistory: { _, _ in XCTFail() }, onCancel: { _ in }))
+        }
+        try show(store)
+        let rootView = try XCTUnwrap(panel.panel.contentView)
+        let edit = try XCTUnwrap(findView(identifier: "clipboard.history.editPin", in: rootView) as? NSButton)
+        let save = try XCTUnwrap(findView(identifier: "clipboard.history.savePinEdit", in: rootView) as? NSButton)
+        let cancel = try XCTUnwrap(findView(identifier: "clipboard.history.cancelPinEdit", in: rootView) as? NSButton)
+        let filter = try XCTUnwrap(findView(identifier: "clipboard.history.contentFilter", in: rootView) as? NSSegmentedControl)
+        XCTAssertTrue(edit.isHidden)
+        XCTAssertTrue(panel.switchPane(.pinned))
+        panel.search("긴 원문")
+        edit.performClick(nil)
+        let editor = try XCTUnwrap(findView(identifier: "clipboard.history.pinEditor", in: rootView) as? NSTextView)
+        XCTAssertEqual(editor.string, original)
+        XCTAssertFalse(panel.switchPane(.history))
+        let enter = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+            timestamp: 0, windowNumber: panel.panel.windowNumber, context: nil, characters: "\r",
+            charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36))
+        XCTAssertTrue(panel.handleKey(enter) === enter)
+        let tab = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+            timestamp: 0, windowNumber: panel.panel.windowNumber, context: nil, characters: "\t",
+            charactersIgnoringModifiers: "\t", isARepeat: false, keyCode: 48))
+        XCTAssertTrue(panel.panel.makeFirstResponder(editor))
+        XCTAssertNil(panel.handleKey(tab))
+        XCTAssertTrue(panel.panel.firstResponder === cancel)
+        XCTAssertNil(panel.handleKey(tab))
+        XCTAssertTrue(panel.panel.firstResponder === save)
+
+        editor.string = "수정 초안"
+        editor.setSelectedRange(NSRange(location: 0, length: 0))
+        XCTAssertTrue(panel.panel.makeFirstResponder(editor))
+        let selectAll = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command,
+            timestamp: 0, windowNumber: panel.panel.windowNumber, context: nil, characters: "a",
+            charactersIgnoringModifiers: "a", isARepeat: false, keyCode: 0))
+        XCTAssertNil(panel.handleKey(selectAll))
+        XCTAssertEqual(editor.selectedRange(), NSRange(location: 0, length: 5))
+        let pasteboard = NSPasteboard.withUniqueName()
+        defer { pasteboard.releaseGlobally() }
+        XCTAssertTrue(editor.writeSelection(to: pasteboard, types: [.string]))
+        XCTAssertEqual(pasteboard.string(forType: .string), "수정 초안")
+        XCTAssertNil(ClipboardPasteboardReader.capture(from: pasteboard))
+        panel.close(restorePreviousApp: false)
+        try show(store)
+        XCTAssertEqual(panel.pane, .history)
+        XCTAssertFalse(edit.isHidden)
+        XCTAssertTrue(panel.switchPane(.pinned))
+        filter.selectedSegment = 1
+        filter.sendAction(filter.action, to: filter.target)
+        edit.performClick(nil)
+        XCTAssertEqual(editor.string, "수정 초안")
+        XCTAssertEqual(panel.pane, .pinned)
+        panel.panel.setContentSize(NSSize(width: 480, height: 340))
+        rootView.layoutSubtreeIfNeeded()
+        XCTAssertGreaterThan(editor.bounds.width, 0)
+        XCTAssertLessThanOrEqual(rootView.convert(save.bounds, from: save).maxX, rootView.bounds.maxX)
+        XCTAssertTrue(panel.panel.makeFirstResponder(save))
+        let space = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+            timestamp: 0, windowNumber: panel.panel.windowNumber, context: nil, characters: " ",
+            charactersIgnoringModifiers: " ", isARepeat: false, keyCode: 49))
+        XCTAssertNil(panel.handleKey(space))
+        XCTAssertEqual(panel.selectedEntry?.content, .text(plain: "수정 초안", rtf: nil, html: nil))
+        XCTAssertEqual(filter.selectedSegment, 0)
+        XCTAssertEqual(try store.snapshot().historyOrder, [entry.id])
+
+        let saved = try XCTUnwrap(panel.selectedEntry)
+        edit.performClick(nil)
+        editor.string = "충돌한 초안"
+        try store.setPinned(saved.id, pinned: false)
+        _ = try store.add(saved.content)
+        try store.setPinned(saved.id, pinned: true)
+        panel.refreshPreservingSelection(try store.snapshot())
+        XCTAssertFalse(save.isEnabled)
+        XCTAssertEqual(editor.string, "충돌한 초안")
+        panel.close(restorePreviousApp: false)
+        try show(store)
+        edit.performClick(nil)
+        XCTAssertFalse(save.isEnabled)
+        XCTAssertEqual(editor.string, "충돌한 초안")
+        let missingSource = Bundle.main.localizedString(forKey: "The original is no longer pinned.", value: nil, table: nil)
+        XCTAssertTrue(rootView.subviews.compactMap { $0 as? NSTextField }.contains { $0.stringValue == missingSource })
+        cancel.performClick(nil)
+
+        panel.search("수정 초안")
+        edit.performClick(nil)
+        editor.string = "변경한 텍스트"
+        save.performClick(nil)
+        XCTAssertEqual(panel.searchQuery, "")
+        XCTAssertEqual(panel.selectedEntry?.content, .text(plain: "변경한 텍스트", rtf: nil, html: nil))
+
+        edit.performClick(nil)
+        editor.string = "이전 계정의 초안"
+        panel.close(restorePreviousApp: false)
+        _ = try router.activateAccount(String(repeating: "a", count: 64))
+        let assignedStore = try ClipboardLibraryHandle(router: router)
+        try show(assignedStore)
+        XCTAssertTrue(edit.isHidden)
+        XCTAssertTrue(editor.string.isEmpty)
+        XCTAssertTrue(panel.switchPane(.pinned))
+        edit.performClick(nil)
+        editor.string = "이미 반영된 수정본"
+        let obstruction = router.root.appendingPathComponent("local/post-save-obstruction")
+        let observer = NotificationCenter.default.addObserver(
+            forName: .NSManagedObjectContextDidSave, object: nil, queue: nil
+        ) { _ in
+            try? FileManager.default.createSymbolicLink(at: obstruction, withDestinationURL: obstruction)
+        }
+        save.performClick(nil)
+        NotificationCenter.default.removeObserver(observer)
+        XCTAssertFalse(editor.isEditable)
+        save.performClick(nil)
+        XCTAssertFalse(editor.isEditable)
+        try FileManager.default.removeItem(at: obstruction)
+        let newID = try ClipboardLibraryStore.logicalID(for: .text(plain: "이미 반영된 수정본", rtf: nil, html: nil))
+        XCTAssertEqual(try assignedStore.pinEditSnapshot().pinnedOrder, [newID])
+        try assignedStore.setPinned(newID, pinned: false)
+        save.performClick(nil)
+        XCTAssertTrue(save.isHidden)
+        XCTAssertNil(panel.selectedEntry)
+        XCTAssertTrue(try assignedStore.pinEditSnapshot().pinnedOrder.isEmpty)
     }
 
     func testInvalidLibrarySnapshotDoesNotReplaceCurrentValuesAndCannotOpen() throws {

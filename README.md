@@ -9,7 +9,7 @@ Switch languages with Caps Lock, adjust your mouse wheel, use side buttons in Sa
 
 **[Download for Mac](https://github.com/Sharknia/TidyTap/releases/latest)** · [한국어](README.ko.md)
 
-0.3.0 adds a pinboard and optional iCloud sync for clipboard history. The panel opens on recent history. Use `⌘1` and `⌘2` to switch tabs, and `⌘,` to open Settings. iCloud sync is off by default. [Implementation and validation](docs/CLIPBOARD_030_EXECUTION.md)
+Starting in 0.4.0, you can edit pinned text directly in the clipboard window. The panel opens on recent history. Use `⌘1` and `⌘2` to switch tabs, and `⌘,` to open Settings. iCloud sync is off by default.
 
 Apple silicon · macOS 15.1+ · English & Korean · [MIT license](LICENSE)
 
@@ -99,8 +99,10 @@ If the [troubleshooting guide](docs/TROUBLESHOOTING.md) does not help, [report a
 
 Build commands, tests, and implementation details are in [Development](docs/DEVELOPMENT.md).
 
-## Clipboard library in 0.3.0
+## Clipboard library
 
 Pins survive normal-history expiry and deletion. Unpinning keeps any valid recent-history entry. New local pins are limited to1,000 logical items/50MiB; pins already received from another Mac are preserved even if the merged library exceeds that budget.
+
+Select a pinned text item and click **Edit content** to change it in the clipboard window. Editing formatted text saves it as plain text. If the window closes mid-edit, reopen it from another app and choose **Resume editing**. The draft is available while TidyTap is running and the library account stays the same.
 
 Enabling iCloud sync sends supported clipboard history and pinboard changes to the same Apple account’s private CloudKit database. Off pauses this Mac’s sync; resuming also includes valid changes retained while paused. Accounts use separate local libraries. Two-Mac sync acceptance is still unverified. The updater itself never sends clipboard content to GitHub.

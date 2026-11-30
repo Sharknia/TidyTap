@@ -20,7 +20,21 @@ public struct ClipboardLibrarySnapshot: Equatable {
 
 @MainActor
 public final class ClipboardLibraryStore: ClipboardHistoryStoring {
-    public enum StoreError: Error { case invalidStore, invalidPath, missingEntry, pinLimit, staleRoute }
+    public enum StoreError: Error {
+        case invalidStore, invalidPath, missingEntry, pinLimit, staleRoute
+        case pinChanged, duplicatePin, emptyPinText
+    }
+
+    public struct PinEditSource {
+        public let entry: ClipboardHistoryEntry
+        fileprivate let pinnedAt: Date
+        fileprivate let objects: Set<URL>
+    }
+
+    public enum PinEditResult {
+        case unchanged
+        case committed(id: UUID, snapshot: ClipboardLibrarySnapshot?)
+    }
     public let directory: URL
     public static let fileName = "library.sqlite"
     private let container: NSPersistentContainer
@@ -122,6 +136,10 @@ public final class ClipboardLibraryStore: ClipboardHistoryStoring {
     public func snapshot(now: Date = Date()) throws -> ClipboardLibrarySnapshot {
         context.reset()
         try prune(now: now); try commit()
+        return try readSnapshot()
+    }
+
+    fileprivate func readSnapshot() throws -> ClipboardLibrarySnapshot {
         let histories = latest(try rows("LibraryHistory"))
         let pins = latest(try rows("LibraryPin"))
         let historyOrder = histories.map { $0.entry.id }
@@ -166,6 +184,61 @@ public final class ClipboardLibraryStore: ClipboardHistoryStoring {
         do { try commit() } catch { context.rollback(); throw error }
     }
 
+    public func pinEditSource(_ id: UUID) throws -> PinEditSource {
+        context.reset()
+        let pins = try rows("LibraryPin", id: id)
+        guard let pin = latest(pins).first, case .text = pin.entry.content else {
+            throw StoreError.pinChanged
+        }
+        return PinEditSource(entry: pin.entry, pinnedAt: pin.timestamp,
+                             objects: Set(pins.map { $0.object.objectID.uriRepresentation() }))
+    }
+
+    public func isPinEditCurrent(_ source: PinEditSource) throws -> Bool {
+        context.reset()
+        return try rows("LibraryPin", id: source.entry.id).contains {
+            source.objects.contains($0.object.objectID.uriRepresentation())
+        }
+    }
+
+    public func replacePin(_ source: PinEditSource, with text: String) throws -> PinEditResult {
+        context.reset()
+        let pins = try rows("LibraryPin")
+        let originals = pins.filter { $0.entry.id == source.entry.id }
+        guard originals.contains(where: { source.objects.contains($0.object.objectID.uriRepresentation()) }),
+              case .text(let original, _, _) = source.entry.content else { throw StoreError.pinChanged }
+        if original == text { return .unchanged }
+        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw StoreError.emptyPinText
+        }
+
+        let content = ClipboardCapturedContent.text(plain: text, rtf: nil, html: nil)
+        let id = try Self.logicalID(for: content)
+        let entry = ClipboardHistoryEntry(id: id, copiedAt: source.entry.copiedAt, content: content)
+        let remaining = latest(pins.filter { $0.entry.id != source.entry.id })
+        guard !remaining.contains(where: { $0.entry.id == id }) else { throw StoreError.duplicatePin }
+        let size = try encoded(entry).count
+        guard size <= maximumItemBytes else { throw StoreError.pinLimit }
+        let retainedBytes = try remaining.reduce(0) { try $0 + encoded($1.entry).count }
+        guard remaining.count < maximumEntries, size + retainedBytes <= maximumBytes else { throw StoreError.pinLimit }
+
+        do {
+            try put(entry, entity: "LibraryPin", timestamp: source.pinnedAt, existing: [])
+            for row in originals { context.delete(row.object) }
+            try context.save()
+        } catch {
+            context.rollback()
+            throw error
+        }
+
+        do {
+            try secureFiles()
+            return .committed(id: id, snapshot: try readSnapshot())
+        } catch {
+            return .committed(id: id, snapshot: nil)
+        }
+    }
+
     public func delete(_ id: UUID) throws { try removeHistory(id: id) }
     public func deleteAll() throws { try removeHistory(id: nil); try removeMarker("last-oversized-copy") }
 
@@ -200,8 +273,10 @@ public final class ClipboardLibraryStore: ClipboardHistoryStoring {
         do { try commit() } catch { context.rollback(); throw error }
     }
 
-    private func rows(_ entity: String) throws -> [Row] {
-        try context.fetch(NSFetchRequest<NSManagedObject>(entityName: entity)).compactMap { object in
+    private func rows(_ entity: String, id: UUID? = nil) throws -> [Row] {
+        let request = NSFetchRequest<NSManagedObject>(entityName: entity)
+        if let id { request.predicate = NSPredicate(format: "id == %@", id as NSUUID) }
+        return try context.fetch(request).compactMap { object in
             guard let id = object.value(forKey: "id") as? UUID,
                   let payload = object.value(forKey: "payload") as? Data,
                   let timestamp = object.value(forKey: "timestamp") as? Date else { throw StoreError.invalidStore }
@@ -391,6 +466,18 @@ public final class ClipboardLibraryHandle: ClipboardHistoryStoring {
     }
     @discardableResult public func promote(_ id: UUID, at: Date = Date()) throws -> ClipboardHistoryEntry? { try router.withStore(route: route) { try $0.promote(id, at: at) } }
     public func setPinned(_ id: UUID, pinned: Bool, at: Date = Date()) throws { try router.withStore(route: route) { try $0.setPinned(id, pinned: pinned, at: at) } }
+    public func pinEditSource(_ id: UUID) throws -> ClipboardLibraryStore.PinEditSource {
+        try router.withStore(route: route, requireCurrent: true) { try $0.pinEditSource(id) }
+    }
+    public func isPinEditCurrent(_ source: ClipboardLibraryStore.PinEditSource) throws -> Bool {
+        try router.withStore(route: route, requireCurrent: true) { try $0.isPinEditCurrent(source) }
+    }
+    public func replacePin(_ source: ClipboardLibraryStore.PinEditSource, with text: String) throws -> ClipboardLibraryStore.PinEditResult {
+        try router.withStore(route: route, requireCurrent: true) { try $0.replacePin(source, with: text) }
+    }
+    public func pinEditSnapshot() throws -> ClipboardLibrarySnapshot {
+        try router.withStore(route: route, requireCurrent: true) { try $0.readSnapshot() }
+    }
     public func delete(_ id: UUID) throws { try router.withStore(route: route) { try $0.delete(id) } }
     public func deleteAll() throws { try router.withStore(route: route) { try $0.deleteAll() } }
     public func recordOversizedCopy(changeCount: Int) throws { try router.withStore(route: route) { try $0.recordOversizedCopy(changeCount: changeCount) } }
