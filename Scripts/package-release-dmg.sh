@@ -1,6 +1,5 @@
 #!/bin/zsh
-# Create a signed, notarized direct-distribution DMG. Credentials remain in the
-# local keychain and ignored LocalSigning.xcconfig.
+# Create a signed, notarized direct-distribution DMG with local credentials.
 set -euo pipefail
 
 project_root="${0:A:h:h}"
@@ -41,10 +40,10 @@ fi
 
 team_id=$(read_xcconfig_value TIDYTAP_DEVELOPMENT_TEAM)
 identity=$(read_xcconfig_value TIDYTAP_DEVELOPER_ID_APPLICATION)
-notary_profile=$(read_xcconfig_value TIDYTAP_NOTARYTOOL_KEYCHAIN_PROFILE)
+icloud_profile=$(read_xcconfig_value TIDYTAP_CLOUDKIT_PROFILE_SPECIFIER)
 require_value TIDYTAP_DEVELOPMENT_TEAM "$team_id"
 require_value TIDYTAP_DEVELOPER_ID_APPLICATION "$identity"
-require_value TIDYTAP_NOTARYTOOL_KEYCHAIN_PROFILE "$notary_profile"
+require_value TIDYTAP_CLOUDKIT_PROFILE_SPECIFIER "$icloud_profile"
 
 if [[ ! "$team_id" =~ '^[A-Z0-9]{10}$' ]]; then
   print -u2 -- "TIDYTAP_DEVELOPMENT_TEAM must be a 10-character Apple Team ID."
@@ -59,15 +58,31 @@ if ! /usr/bin/security find-identity -v -p codesigning 2>/dev/null | /usr/bin/gr
   print -u2 -- "The configured Developer ID Application identity is unavailable in this keychain."
   exit 2
 fi
-# Resolve the file keychain explicitly: implicit profile lookup may select a
-# different credential with the same profile name from another keychain store.
-notary_keychain=$(/usr/bin/security default-keychain -d user | /usr/bin/sed -E 's/^[[:space:]]*"//; s/"[[:space:]]*$//')
-if [[ ! -f "$notary_keychain" ]]; then
-  print -u2 -- "The default user keychain file is unavailable."
+notary_dir=${TIDYTAP_NOTARY_CREDENTIALS_DIR:-}
+if [[ -z "$notary_dir" || ! -r "$notary_dir/testflight.env" ]]; then
+  print -u2 -- "Set TIDYTAP_NOTARY_CREDENTIALS_DIR to the local directory containing the App Store Connect team key and testflight.env."
   exit 2
 fi
-if ! /usr/bin/xcrun notarytool history --keychain-profile "$notary_profile" --keychain "$notary_keychain" >/dev/null 2>&1; then
-  print -u2 -- "The configured notarytool keychain profile is unavailable or unusable."
+read_notary_value() {
+  /usr/bin/awk -v key="$1" '
+    $0 ~ "^[[:space:]]*(export[[:space:]]+)?" key "=" {
+      sub(/^[^=]*=/, "")
+      gsub(/^[[:space:]"\047]+|[[:space:]"\047]+$/, "")
+      print
+      exit
+    }
+  ' "$notary_dir/testflight.env"
+}
+notary_key_id=$(read_notary_value ASC_KEY_ID)
+notary_issuer_id=$(read_notary_value ASC_ISSUER_ID)
+notary_key="$notary_dir/AuthKey_$notary_key_id.p8"
+if [[ ! "$notary_key_id" =~ '^[A-Z0-9]{10}$' || ! "$notary_issuer_id" =~ '^[[:xdigit:]]{8}(-[[:xdigit:]]{4}){3}-[[:xdigit:]]{12}$' || ! -r "$notary_key" ]]; then
+  print -u2 -- "The local App Store Connect team key or its identifiers are missing or invalid."
+  exit 2
+fi
+notary_credentials=(--key "$notary_key" --key-id "$notary_key_id" --issuer "$notary_issuer_id")
+if ! /usr/bin/xcrun notarytool history "${notary_credentials[@]}" >/dev/null 2>&1; then
+  print -u2 -- "Apple notarization could not authenticate the App Store Connect team key."
   exit 2
 fi
 
@@ -88,19 +103,23 @@ print_sanitized_log() {
   TIDYTAP_PROJECT_ROOT="$project_root" \
     TIDYTAP_IDENTITY="$identity" \
     TIDYTAP_TEAM_ID="$team_id" \
-    TIDYTAP_NOTARY_PROFILE="$notary_profile" \
+    TIDYTAP_NOTARY_KEY="$notary_key" \
+    TIDYTAP_NOTARY_KEY_ID="$notary_key_id" \
+    TIDYTAP_NOTARY_ISSUER_ID="$notary_issuer_id" \
     /usr/bin/perl -ne '
       BEGIN {
         $root = $ENV{TIDYTAP_PROJECT_ROOT};
         $identity = $ENV{TIDYTAP_IDENTITY};
         $team = $ENV{TIDYTAP_TEAM_ID};
-        $profile = $ENV{TIDYTAP_NOTARY_PROFILE};
         $count = 0;
       }
       s/\Q$root\E/<project>/g;
       s/\Q$identity\E/<signing-identity>/g;
       s/\Q$team\E/<team-id>/g;
-      s/\Q$profile\E/<notary-profile>/g;
+      for $name (qw(TIDYTAP_NOTARY_KEY TIDYTAP_NOTARY_KEY_ID TIDYTAP_NOTARY_ISSUER_ID)) {
+        $value = $ENV{$name};
+        s/\Q$value\E/<notary-credential>/g;
+      }
       s{/(?:Users|private/var/folders|var/folders)/[^\s:]+}{<local-path>}g;
       s/[\r\n]+//g;
       $_ = substr($_, 0, 400) . "...\n" if length($_) > 400;
@@ -141,7 +160,9 @@ run_step \
     archive
 
 export_options="$candidate_dir/ExportOptions.plist"
-/usr/bin/python3 - "$export_options" "$team_id" "$identity" <<'PY'
+app_identifier=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' \
+  "$archive_path/Products/Applications/TidyTap.app/Contents/Info.plist")
+/usr/bin/python3 - "$export_options" "$team_id" "$identity" "$app_identifier" "$icloud_profile" <<'PY'
 import plistlib
 import sys
 
@@ -152,6 +173,7 @@ with open(sys.argv[1], "wb") as output:
         "signingStyle": "manual",
         "teamID": sys.argv[2],
         "signingCertificate": sys.argv[3],
+        "provisioningProfiles": {sys.argv[4]: sys.argv[5]},
     }, output)
 PY
 export_path="$candidate_dir/export"
@@ -209,6 +231,10 @@ run_step \
   "Release app nested-code verification" \
   "Check Developer ID signing of Sparkle's bundled services." \
   /usr/bin/codesign --verify --deep --strict --verbose=2 "$app_path"
+run_step \
+  "Release CloudKit configuration verification" \
+  "Configure the matching container, app entitlement and Developer ID provisioning profile." \
+  /usr/bin/python3 "$project_root/Scripts/verify-clipboard-cloudkit-configuration.py" "$app_path" --require-cloudkit
 
 version=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app_path/Contents/Info.plist")
 if [[ -z "$version" ]]; then
@@ -243,8 +269,13 @@ fi
 
 run_step \
   "Notarization submission" \
-  "Check Apple notarization service availability and the local keychain profile." \
-  /usr/bin/xcrun notarytool submit "$candidate_dmg" --keychain-profile "$notary_profile" --wait --keychain "$notary_keychain"
+  "Check Apple notarization service availability and the App Store Connect team key." \
+  /usr/bin/xcrun notarytool submit "$candidate_dmg" "${notary_credentials[@]}" --wait --output-format json
+notary_status=$(/usr/bin/plutil -extract status raw "$candidate_dir/step-$step_number.log")
+if [[ "$notary_status" != Accepted ]]; then
+  print -u2 -- "Apple notarization did not accept the release DMG: $notary_status."
+  exit 1
+fi
 run_step \
   "Notarization stapling" \
   "Apple accepted the candidate, but its ticket could not be attached." \
