@@ -5,7 +5,7 @@ description: Prepare and publish a TidyTap macOS release through the local Devel
 
 # TidyTap Release
 
-Use this skill only for an explicit TidyTap release request such as “배포하자”, “릴리즈하자”, “DMG 배포”, or “release TidyTap”. It uses the release Mac’s existing Developer ID identity and notarytool profile. It does not create App Store Connect credentials, GitHub Actions signing secrets, or a new distribution service.
+Use this skill only for an explicit TidyTap release request such as “배포하자”, “릴리즈하자”, “DMG 배포”, or “release TidyTap”. It uses the release Mac’s existing Developer ID identity and App Store Connect team API key. It does not create App Store Connect credentials, GitHub Actions signing secrets, or a new distribution service.
 
 ## Version gate
 
@@ -23,7 +23,7 @@ Preserve unrelated user changes. Never force-move an existing tag, overwrite a p
 
 ## Local release workflow
 
-Use the ignored `Config/LocalSigning.xcconfig` and existing Keychain identity/profile. Do not print or copy their values. Confirm the Developer ID certificate and notary profile are present and usable before starting the build; if they are expired or missing, request only the required credential action and stop.
+Use the ignored `Config/LocalSigning.xcconfig`, login Keychain identity, and App Store Connect team API key. Point `TIDYTAP_NOTARY_CREDENTIALS_DIR` to the private directory containing the key and `testflight.env`, as documented in `docs/RELEASE.md`. Do not print or copy the private key. Confirm the Developer ID certificate and team key are present and usable before starting the build; if they are expired or missing, request only the required credential action and stop.
 
 Update only the project version/build metadata and current release documentation required for the selected version. Run the repository tests and the relevant release-order checks. Reuse `Scripts/package-release-dmg.sh`; do not duplicate its signing, notarization, stapling, Gatekeeper, checksum, or atomic publication logic.
 

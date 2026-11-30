@@ -90,32 +90,29 @@ The release operator needs all of the following on the release Mac:
 
 1. A valid **Developer ID Application** signing identity, including its private
    key, in the login keychain.
-2. A notarytool keychain profile that is already able to authenticate with
-   Apple's notary service. Keep its name local; do not export credentials into
-   this repository.
+2. An App Store Connect team API key authorized for Apple notarization.
+   Keep `AuthKey_<key ID>.p8` and `testflight.env` in the same private directory.
+   The env file contains `ASC_KEY_ID` and `ASC_ISSUER_ID`.
 3. A local config created by copying the example:
 
    ```sh
    cp Config/LocalSigning.xcconfig.example Config/LocalSigning.xcconfig
    ```
 
-   Fill only these values in the ignored local file:
+   Fill the signing and CloudKit values in the ignored local file:
 
    ```xcconfig
    TIDYTAP_DEVELOPMENT_TEAM = ABCDE12345
    TIDYTAP_DEVELOPER_ID_APPLICATION = Developer ID Application: Legal Name (ABCDE12345)
-   TIDYTAP_NOTARYTOOL_KEYCHAIN_PROFILE = local-notary-profile-name
+   TIDYTAP_CLOUDKIT_CONTAINER_IDENTIFIER = iCloud.com.sharknia.TidyTap
+   TIDYTAP_CLOUDKIT_ENTITLEMENTS = Config/TidyTap.entitlements
+   TIDYTAP_CLOUDKIT_PROFILE_SPECIFIER = TidyTap Developer ID iCloud
    ```
 
-`TIDYTAP_DEVELOPMENT_TEAM` must match the Team ID in the Developer ID identity.
-The profile name refers to credentials stored in Keychain, not to a file in the
-repository.
-
-The public packaging script explicitly passes the current user's default file
-keychain to both the profile preflight and submission. This keeps the selected
-credential store consistent when implicit profile lookup finds another entry
-with the same name. The existing profile may use an app-specific password or
-an existing App Store Connect API key; private key files stay outside the repository.
+`TIDYTAP_DEVELOPMENT_TEAM` must match the Developer ID signing identity and
+the App Store Connect team that owns the notarization key. Install the named
+Developer ID provisioning profile in Xcode before building. See the
+[CloudKit setup](CLIPBOARD_ICLOUD_RELEASE_SETUP.md).
 
 ## Build, sign, notarize, staple
 
@@ -128,7 +125,7 @@ Scripts/verify-release-build-settings.sh --require-local
 Then run the one-shot release workflow:
 
 ```sh
-Scripts/package-release-dmg.sh
+TIDYTAP_NOTARY_CREDENTIALS_DIR="/path/to/private/credentials" Scripts/package-release-dmg.sh
 ```
 
 It archives and exports the Release scheme with Developer ID signing, then
@@ -151,7 +148,7 @@ credential-sanitized diagnostic excerpt with a concrete next check; it never
 prints local config values, keychain credentials, or notarization secrets.
 
 The workflow fails before archiving if any of the local config, Team ID,
-Developer ID identity, or usable notarytool profile is absent. It does not
+Developer ID identity, or usable notarization team key is absent. It does not
 upload to GitHub or install the app.
 
 ## In-app updates from the next release onward
@@ -253,7 +250,7 @@ The user selects the exact version before any version edit, tag, push, or public
 release.
 
 After the version is selected, the skill validates the clean final main commit,
-reuses the local signing configuration and Keychain notary profile, invokes
+reuses the local signing configuration and notarization team API key, invokes
 `Scripts/package-release-dmg.sh`, and checks the exact DMG with
 `Scripts/verify-release-artifact.sh`. Only a verified candidate may be tagged
 and uploaded to a new GitHub Release. Existing tags and published releases are

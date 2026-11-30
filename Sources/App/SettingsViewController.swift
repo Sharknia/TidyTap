@@ -24,6 +24,7 @@ final class SettingsViewController: NSViewController {
         static let mousePermissions = "settings.mouse.permissions"
         static let capsSwitch = "settings.caps.switch"
         static let finderCutPasteSwitch = "settings.finderCutPaste.switch"
+        static let clipboardSyncSwitch = "settings.clipboardHistory.iCloud"
         static let clipboardHistorySwitch = "settings.clipboardHistory.switch"
         static let clipboardOptions = "settings.clipboardHistory.options"
         static let clipboardShortcutButton = "settings.clipboardHistory.shortcut"
@@ -42,6 +43,8 @@ final class SettingsViewController: NSViewController {
     var onSettingsChange: ((TidyTapSettings) -> Void)?
     var onPermissionSettingsRequest: ((TidyTapPermission) -> Void)?
     var captureClipboardShortcut: (() -> TidyTapClipboardShortcut?)?
+    var onICloudSyncChanged: ((Bool) -> Void)?
+    var onRetryClipboardSync: (() -> Void)?
     var onClearClipboardHistory: (() -> Void)?
     var onCheckForUpdates: (() -> Void)?
 
@@ -59,6 +62,12 @@ final class SettingsViewController: NSViewController {
     private let statusMessage = NSTextField(wrappingLabelWithString: "")
     private let capsSwitch = NSSwitch()
     private let finderCutPasteSwitch = NSSwitch()
+    private let clipboardSyncSwitch = NSSwitch()
+    private let clipboardSyncStatus = NSTextField(wrappingLabelWithString: "")
+    private let clipboardSyncRetry = NSButton()
+    private var syncEnabled = false
+    private var syncPauseNeedsRetry = false
+    private var syncState: ClipboardSyncCoordinator.State = .off
     private let clipboardHistorySwitch = NSSwitch()
     private let clipboardShortcutButton = NSButton()
     private let clipboardPasteStyle = NSPopUpButton()
@@ -226,6 +235,7 @@ final class SettingsViewController: NSViewController {
         contentStack.arrangedSubviews.last?.widthAnchor.constraint(equalTo: contentStack.widthAnchor).isActive = true
 
         configureActions()
+        applyClipboardSync(enabled: syncEnabled, state: syncState, pauseNeedsRetry: syncPauseNeedsRetry)
         apply(settings)
         applyPermissionState(permissionState)
     }
@@ -388,15 +398,16 @@ final class SettingsViewController: NSViewController {
     private func featureRow(
         symbol: String,
         title: String,
-        caption: String,
+        caption: String = "",
         toggle: NSSwitch,
-        identifier: String
+        identifier: String,
+        captionView: NSView? = nil
     ) -> NSView {
         let row = NSView()
         row.translatesAutoresizingMaskIntoConstraints = false
 
         let icon = symbolImageView(symbol)
-        let labels = rowLabels(title: title, caption: caption)
+        let labels = rowLabels(title: title, caption: caption, captionView: captionView)
         toggle.identifier = NSUserInterfaceItemIdentifier(identifier)
         toggle.setAccessibilityLabel(title)
         toggle.translatesAutoresizingMaskIntoConstraints = false
@@ -486,10 +497,70 @@ final class SettingsViewController: NSViewController {
             group.addArrangedSubview(view)
             view.widthAnchor.constraint(equalTo: group.widthAnchor).isActive = true
         }
+        group.addArrangedSubview(separator())
+        let sync = clipboardSyncRow()
+        group.addArrangedSubview(sync)
+        sync.widthAnchor.constraint(equalTo: group.widthAnchor).isActive = true
         clipboardOptionsSeparator = divider
         clipboardOptionsRowView = options
         return group
     }
+
+    private func clipboardSyncRow() -> NSView {
+        clipboardSyncSwitch.target = self
+        clipboardSyncSwitch.action = #selector(changeClipboardSync(_:))
+        clipboardSyncStatus.font = .systemFont(ofSize: 12)
+        clipboardSyncStatus.maximumNumberOfLines = 2
+        clipboardSyncStatus.identifier = .init("settings.clipboardHistory.syncStatus")
+        clipboardSyncRetry.title = syncText("Retry")
+        clipboardSyncRetry.target = self
+        clipboardSyncRetry.action = #selector(retryClipboardSync(_:))
+        clipboardSyncRetry.bezelStyle = .rounded
+        clipboardSyncRetry.controlSize = .small
+        clipboardSyncRetry.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+        clipboardSyncRetry.setContentCompressionResistancePriority(.required, for: .horizontal)
+        clipboardSyncRetry.identifier = .init("settings.clipboardHistory.syncRetry")
+
+        let caption = NSStackView(views: [clipboardSyncStatus, clipboardSyncRetry])
+        caption.alignment = .centerY
+        caption.spacing = 8
+        return featureRow(symbol: "icloud", title: syncText("iCloud sync"), toggle: clipboardSyncSwitch,
+            identifier: ControlIdentifier.clipboardSyncSwitch, captionView: caption)
+    }
+
+    private func syncText(_ key: String) -> String { localizationBundle.localizedString(forKey: key, value: key, table: nil) }
+    func applyClipboardSync(enabled: Bool, state: ClipboardSyncCoordinator.State, pauseNeedsRetry: Bool = false) {
+        syncPauseNeedsRetry = pauseNeedsRetry
+        syncEnabled = enabled
+        syncState = state
+        clipboardSyncSwitch.state = enabled ? .on : .off
+        let message: String
+        switch state {
+        case .off: message = "When resumed, saved history and pinboard changes will merge."
+        case .starting: message = "Connecting to iCloud…"
+        case .syncing: message = "History and pinboard changes sync automatically."
+        case .pausing: message = pauseNeedsRetry ? "Could not finish pausing. Retry to confirm sync has stopped." : "Pausing iCloud sync…"
+        case .waitingAccount: message = "Sign in to iCloud to resume sync."
+        case .configurationError: message = "iCloud sync is unavailable in this version."
+        case .failed: message = "iCloud sync could not complete. Your local library is available."
+        }
+        clipboardSyncStatus.stringValue = syncText(message)
+        let needsAttention = pauseNeedsRetry || [.waitingAccount, .configurationError, .failed].contains(state)
+        clipboardSyncStatus.textColor = needsAttention ? .systemOrange : .secondaryLabelColor
+        clipboardSyncRetry.isHidden = !(pauseNeedsRetry || (enabled && [.waitingAccount, .failed].contains(state)))
+    }
+    func restoreClipboardSyncAfterSaveFailure(enabled: Bool, state: ClipboardSyncCoordinator.State, pauseNeedsRetry: Bool) {
+        applyClipboardSync(enabled: enabled, state: state, pauseNeedsRetry: pauseNeedsRetry)
+        clipboardSyncStatus.stringValue = syncText("Could not save the iCloud sync setting.")
+        clipboardSyncStatus.textColor = .systemOrange
+    }
+    @objc private func changeClipboardSync(_ sender: NSSwitch) {
+        let desired = sender.state == .on
+        if delegate?.settingsViewController(self, didChangeICloudSyncEnabled: desired) == true { return }
+        if let onICloudSyncChanged { onICloudSyncChanged(desired) }
+        else { sender.state = syncEnabled ? .on : .off }
+    }
+    @objc private func retryClipboardSync(_ sender: NSButton) { if syncEnabled || syncPauseNeedsRetry { onRetryClipboardSync?() } }
 
     private func updateClipboardOptionsVisibility() {
         let hidden = clipboardHistorySwitch.state != .on
@@ -649,7 +720,7 @@ final class SettingsViewController: NSViewController {
         return footer
     }
 
-    private func rowLabels(title: String, caption: String) -> NSStackView {
+    private func rowLabels(title: String, caption: String, captionView: NSView? = nil) -> NSStackView {
         let stack = NSStackView()
         stack.orientation = .vertical
         stack.alignment = .leading
@@ -660,12 +731,16 @@ final class SettingsViewController: NSViewController {
         titleLabel.font = .systemFont(ofSize: 14, weight: .medium)
         titleLabel.lineBreakMode = .byWordWrapping
         titleLabel.maximumNumberOfLines = 2
+        stack.addArrangedSubview(titleLabel)
+        if let captionView {
+            stack.addArrangedSubview(captionView)
+            return stack
+        }
         let captionLabel = NSTextField(labelWithString: caption)
         captionLabel.font = .systemFont(ofSize: 12)
         captionLabel.textColor = .secondaryLabelColor
         captionLabel.lineBreakMode = .byWordWrapping
         captionLabel.maximumNumberOfLines = 2
-        stack.addArrangedSubview(titleLabel)
         stack.addArrangedSubview(captionLabel)
         return stack
     }
@@ -1320,8 +1395,13 @@ private final class SemanticSurfaceView: NSView {
 
 @MainActor
 protocol SettingsViewControllerDelegate: AnyObject {
+    func settingsViewController(_ controller: SettingsViewController, didChangeICloudSyncEnabled enabled: Bool) -> Bool
     /// Return true when the delegate handled the action; false selects the
     /// controller's closure fallback.
     func settingsViewController(_ controller: SettingsViewController, didChange settings: TidyTapSettings) -> Bool
     func settingsViewControllerRequestsPermissionSettings(_ controller: SettingsViewController, permission: TidyTapPermission) -> Bool
+}
+
+extension SettingsViewControllerDelegate {
+    func settingsViewController(_ controller: SettingsViewController, didChangeICloudSyncEnabled enabled: Bool) -> Bool { false }
 }

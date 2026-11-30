@@ -41,8 +41,7 @@ if $require_local; then
 
   team_id=$(read_xcconfig_value TIDYTAP_DEVELOPMENT_TEAM "$local_config")
   identity=$(read_xcconfig_value TIDYTAP_DEVELOPER_ID_APPLICATION "$local_config")
-  notary_profile=$(read_xcconfig_value TIDYTAP_NOTARYTOOL_KEYCHAIN_PROFILE "$local_config")
-  if [[ ! "$team_id" =~ '^[A-Z0-9]{10}$' || -z "$identity" || -z "$notary_profile" ]]; then
+  if [[ ! "$team_id" =~ '^[A-Z0-9]{10}$' || -z "$identity" ]]; then
     print -u2 -- "Local signing configuration has missing or invalid values."
     exit 2
   fi
@@ -54,6 +53,12 @@ for target in TidyTap TidyTapHelper; do
   grep -q 'ENABLE_HARDENED_RUNTIME = YES' <<<"$settings"
   grep -q 'CODE_SIGN_STYLE = Manual' <<<"$settings"
   grep -q 'OTHER_CODE_SIGN_FLAGS = --timestamp' <<<"$settings"
+  if [[ "$target" == "TidyTap" ]]; then
+    grep -Fq 'CODE_SIGN_ENTITLEMENTS = "$(TIDYTAP_CLOUDKIT_ENTITLEMENTS)"' TidyTap.xcodeproj/project.pbxproj || {
+      print -u2 -- "Main app is missing the optional CloudKit entitlement build setting."
+      exit 1
+    }
+  fi
 
   if $require_local; then
     grep -Fq "DEVELOPMENT_TEAM = $team_id" <<<"$settings"
