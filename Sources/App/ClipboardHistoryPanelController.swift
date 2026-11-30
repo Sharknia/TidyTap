@@ -78,6 +78,7 @@ final class ClipboardHistoryPanelController: NSObject, NSTableViewDataSource, NS
     private var paneStates = [Pane: PaneState]()
     private var library = LibrarySnapshot(entries: [], historyOrder: [], pinnedOrder: [])
     private let localizationBundle: Bundle
+    private let onOpenSettings: (() -> Void)?
     private let scopeControl = NSSegmentedControl()
     private let pinButton = NSButton()
     private var displaySession = UUID()
@@ -115,8 +116,9 @@ final class ClipboardHistoryPanelController: NSObject, NSTableViewDataSource, NS
     private var isFiltering = false
     private var inFlightSelection: SelectionTarget?
 
-    init(localizationBundle: Bundle = .main) {
+    init(localizationBundle: Bundle = .main, onOpenSettings: (() -> Void)? = nil) {
         self.localizationBundle = localizationBundle
+        self.onOpenSettings = onOpenSettings
         panel = NSPanel(
             contentRect: NSRect(x: 0, y: 0, width: 800, height: 460),
             styleMask: [.titled, .closable, .fullSizeContentView],
@@ -137,7 +139,7 @@ final class ClipboardHistoryPanelController: NSObject, NSTableViewDataSource, NS
         panel.delegate = self
         buildContent()
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp]) { [weak self] event in
-            guard let self else { return event }
+            guard let self, self.panel.isKeyWindow else { return event }
             return self.handleKey(event)
         }
     }
@@ -708,7 +710,16 @@ final class ClipboardHistoryPanelController: NSObject, NSTableViewDataSource, NS
     }
 
     func handleKey(_ event: NSEvent) -> NSEvent? {
-        guard panel.isVisible, panel.isKeyWindow else { return event }
+        guard panel.isVisible else { return event }
+        if event.type == .keyDown, event.charactersIgnoringModifiers == ",",
+           event.modifierFlags.intersection([.command, .shift, .control, .option]) == .command,
+           let onOpenSettings {
+            if !event.isARepeat {
+                close(restorePreviousApp: false)
+                onOpenSettings()
+            }
+            return nil
+        }
         let command = paneKeyState.handle(event)
         if let target = command.pane, !switchPane(target) { paneKeyState.reject(event.keyCode); return event }
         if command.consumed { return nil }

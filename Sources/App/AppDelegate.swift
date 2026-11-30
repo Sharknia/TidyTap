@@ -455,7 +455,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, SPUUpdaterDelegate {
                 .map { $0 == NSPasteboard.general.changeCount } ?? false
             let preferences = TidyTapPreferencesStore(defaults: launchSmoke?.makePreferences())
             clipboardPasteTarget = ClipboardPasteTarget(application: application, sessionID: sessionID)
-            let panel = clipboardHistoryPanel ?? ClipboardHistoryPanelController()
+            let panel = clipboardHistoryPanel ?? ClipboardHistoryPanelController(onOpenSettings: { [weak self] in
+                self?.startSettingsSession()
+            })
             clipboardHistoryPanel = panel
             // Activating the history panel also raises other windows owned by
             // this app. Keep Settings out of the way until explicitly reopened.

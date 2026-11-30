@@ -14,13 +14,14 @@ def validate_claims(info, entitlements, profile, team, now=None):
     allowed = profile.get('Entitlements', {})
     app_id = entitlements.get('com.apple.application-identifier')
     environment = allowed.get('com.apple.developer.icloud-container-environment')
+    allowed_services = allowed.get('com.apple.developer.icloud-services')
     def includes(values, value):
         return isinstance(values, list) and value in values
     checks = [
         includes(entitlements.get('com.apple.developer.icloud-container-identifiers'), identifier),
         includes(allowed.get('com.apple.developer.icloud-container-identifiers'), identifier),
         includes(entitlements.get('com.apple.developer.icloud-services'), 'CloudKit'),
-        includes(allowed.get('com.apple.developer.icloud-services'), 'CloudKit'),
+        allowed_services == '*' or includes(allowed_services, 'CloudKit'),
         bool(team) and includes(profile.get('TeamIdentifier'), team),
         entitlements.get('com.apple.developer.team-identifier') == team,
         profile.get('ProvisionsAllDevices') is True,

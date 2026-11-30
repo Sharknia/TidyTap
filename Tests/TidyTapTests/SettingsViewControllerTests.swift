@@ -56,6 +56,32 @@ final class SettingsViewControllerTests: XCTestCase {
         XCTAssertFalse(try state.handle(key(.keyDown, [])).consumed)
     }
 
+    func testCommandCommaClosesClipboardPanelAndOpensSettings() throws {
+        var actions = [String]()
+        let panel = ClipboardHistoryPanelController(onOpenSettings: { actions.append("settings") })
+        defer { panel.close(restorePreviousApp: false) }
+        XCTAssertTrue(panel.show(snapshot: historySnapshot([]), displayID: nil, pasteFormattedByDefault: false,
+            latestCopyTooLarge: false, onPaste: { _,_ in XCTFail() }, onSetPinned: { _,_,_ in XCTFail() },
+            onDeleteHistory: { _,_ in XCTFail() }, onCancel: { restorePreviousApp in
+                XCTAssertFalse(restorePreviousApp)
+                actions.append("close")
+            }))
+        func comma(_ modifiers: NSEvent.ModifierFlags) throws -> NSEvent {
+            try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: modifiers,
+                timestamp: 0, windowNumber: panel.panel.windowNumber, context: nil, characters: ",",
+                charactersIgnoringModifiers: ",", isARepeat: false, keyCode: 43))
+        }
+        let plain = try comma([])
+        let shifted = try comma([.command, .shift])
+        XCTAssertTrue(panel.handleKey(plain) === plain)
+        XCTAssertTrue(panel.handleKey(shifted) === shifted)
+        let shortcut = try comma(.command)
+        XCTAssertNil(panel.handleKey(shortcut))
+        XCTAssertFalse(panel.isVisible)
+        XCTAssertEqual(actions, ["close", "settings"])
+        XCTAssertTrue(panel.handleKey(shortcut) === shortcut)
+    }
+
     func testMutationCompletionPreservesCurrentPaneSelectionAndOldSessionCannotChangeNewOne() throws {
         let h = try libraryEntry("H"), p = try libraryEntry("P")
         let initial = ClipboardLibrarySnapshot(entries: [h,p], historyOrder: [h.id], pinnedOrder: [p.id])
@@ -202,6 +228,11 @@ final class SettingsViewControllerTests: XCTestCase {
         controller.applyClipboardSync(enabled: true, state: .configurationError)
         let toggle = try XCTUnwrap(findView(identifier: SettingsViewController.ControlIdentifier.clipboardSyncSwitch,
             in: controller.view) as? NSSwitch)
+        let status = try XCTUnwrap(findView(identifier: "settings.clipboardHistory.syncStatus", in: controller.view))
+        let button = try XCTUnwrap(findView(identifier: "settings.clipboardHistory.syncRetry", in: controller.view) as? NSButton)
+        let syncRow = try XCTUnwrap(toggle.superview)
+        XCTAssertTrue(status.isDescendant(of: syncRow))
+        XCTAssertTrue(button.isHidden)
         XCTAssertFalse(toggle.isHiddenOrHasHiddenAncestor); XCTAssertEqual(toggle.state, .on)
         controller.apply(.defaults); XCTAssertEqual(toggle.state, .on)
         var input = 0, desired = [Bool]()
@@ -212,7 +243,6 @@ final class SettingsViewControllerTests: XCTestCase {
         toggle.performClick(nil); XCTAssertEqual(desired, [false]); XCTAssertEqual(input, 0)
         var retry = 0; controller.onRetryClipboardSync = { retry += 1 }
         controller.applyClipboardSync(enabled: false, state: .pausing, pauseNeedsRetry: true)
-        let button = try XCTUnwrap(findView(identifier: "settings.clipboardHistory.syncRetry", in: controller.view) as? NSButton)
         XCTAssertFalse(button.isHidden); button.performClick(nil)
         XCTAssertEqual(retry, 1); XCTAssertEqual(toggle.state, .off)
         controller.restoreClipboardSyncAfterSaveFailure(enabled: false, state: .pausing, pauseNeedsRetry: true)

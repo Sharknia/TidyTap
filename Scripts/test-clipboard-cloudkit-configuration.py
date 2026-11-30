@@ -34,10 +34,19 @@ class CloudKitConfigurationTests(unittest.TestCase):
     def test_matching_synthetic_claims(self):
         checker.validate_claims(self.info, self.claims, self.profile, 'TESTTEAM01', self.now)
 
+    def test_profile_can_allow_any_icloud_service_but_app_must_claim_cloudkit(self):
+        key = 'com.apple.developer.icloud-services'
+        self.profile['Entitlements'][key] = '*'
+        checker.validate_claims(self.info, self.claims, self.profile, 'TESTTEAM01', self.now)
+        self.claims[key] = '*'
+        with self.assertRaises(ValueError):
+            checker.validate_claims(self.info, self.claims, self.profile, 'TESTTEAM01', self.now)
+
     def test_profile_mismatches_fail_closed(self):
         for key, value in [
             ('com.apple.developer.icloud-container-identifiers', []),
             ('com.apple.developer.icloud-container-identifiers', 'iCloud.synthetic'),
+            ('com.apple.developer.icloud-services', ['CloudDocuments']),
             ('com.apple.developer.aps-environment', 'development'),
             ('com.apple.application-identifier', 'OTHER.test.synthetic'),
             ('com.apple.developer.icloud-container-environment', 'NotProduction'),

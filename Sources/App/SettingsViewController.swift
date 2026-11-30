@@ -63,7 +63,7 @@ final class SettingsViewController: NSViewController {
     private let capsSwitch = NSSwitch()
     private let finderCutPasteSwitch = NSSwitch()
     private let clipboardSyncSwitch = NSSwitch()
-    private let clipboardSyncStatus = NSTextField(labelWithString: "")
+    private let clipboardSyncStatus = NSTextField(wrappingLabelWithString: "")
     private let clipboardSyncRetry = NSButton()
     private var syncEnabled = false
     private var syncPauseNeedsRetry = false
@@ -235,7 +235,7 @@ final class SettingsViewController: NSViewController {
         contentStack.arrangedSubviews.last?.widthAnchor.constraint(equalTo: contentStack.widthAnchor).isActive = true
 
         configureActions()
-        applyClipboardSync(enabled: syncEnabled, state: syncState)
+        applyClipboardSync(enabled: syncEnabled, state: syncState, pauseNeedsRetry: syncPauseNeedsRetry)
         apply(settings)
         applyPermissionState(permissionState)
     }
@@ -398,15 +398,16 @@ final class SettingsViewController: NSViewController {
     private func featureRow(
         symbol: String,
         title: String,
-        caption: String,
+        caption: String = "",
         toggle: NSSwitch,
-        identifier: String
+        identifier: String,
+        captionView: NSView? = nil
     ) -> NSView {
         let row = NSView()
         row.translatesAutoresizingMaskIntoConstraints = false
 
         let icon = symbolImageView(symbol)
-        let labels = rowLabels(title: title, caption: caption)
+        let labels = rowLabels(title: title, caption: caption, captionView: captionView)
         toggle.identifier = NSUserInterfaceItemIdentifier(identifier)
         toggle.setAccessibilityLabel(title)
         toggle.translatesAutoresizingMaskIntoConstraints = false
@@ -496,48 +497,62 @@ final class SettingsViewController: NSViewController {
             group.addArrangedSubview(view)
             view.widthAnchor.constraint(equalTo: group.widthAnchor).isActive = true
         }
-        let sync = featureRow(symbol: "icloud", title: syncText("iCloud sync"),
-            caption: syncText("When resumed, saved history and pinboard changes will merge."),
-            toggle: clipboardSyncSwitch, identifier: ControlIdentifier.clipboardSyncSwitch)
-        group.addArrangedSubview(sync); sync.widthAnchor.constraint(equalTo: group.widthAnchor).isActive = true
-        clipboardSyncSwitch.target = self; clipboardSyncSwitch.action = #selector(changeClipboardSync(_:))
-        clipboardSyncStatus.font = .systemFont(ofSize: 11); clipboardSyncStatus.textColor = .secondaryLabelColor
-        clipboardSyncStatus.maximumNumberOfLines = 2
-        clipboardSyncStatus.identifier = .init("settings.clipboardHistory.syncStatus")
-        clipboardSyncRetry.title = syncText("Retry"); clipboardSyncRetry.target = self
-        clipboardSyncRetry.action = #selector(retryClipboardSync(_:))
-        clipboardSyncRetry.identifier = .init("settings.clipboardHistory.syncRetry")
-        let statusRow = NSStackView(views: [clipboardSyncStatus, clipboardSyncRetry])
-        statusRow.orientation = .horizontal; statusRow.spacing = 8
-        statusRow.translatesAutoresizingMaskIntoConstraints = false
-        group.addArrangedSubview(statusRow)
-        NSLayoutConstraint.activate([statusRow.widthAnchor.constraint(equalTo: group.widthAnchor),
-            statusRow.heightAnchor.constraint(greaterThanOrEqualToConstant: 32)])
+        group.addArrangedSubview(separator())
+        let sync = clipboardSyncRow()
+        group.addArrangedSubview(sync)
+        sync.widthAnchor.constraint(equalTo: group.widthAnchor).isActive = true
         clipboardOptionsSeparator = divider
         clipboardOptionsRowView = options
         return group
     }
 
+    private func clipboardSyncRow() -> NSView {
+        clipboardSyncSwitch.target = self
+        clipboardSyncSwitch.action = #selector(changeClipboardSync(_:))
+        clipboardSyncStatus.font = .systemFont(ofSize: 12)
+        clipboardSyncStatus.maximumNumberOfLines = 2
+        clipboardSyncStatus.identifier = .init("settings.clipboardHistory.syncStatus")
+        clipboardSyncRetry.title = syncText("Retry")
+        clipboardSyncRetry.target = self
+        clipboardSyncRetry.action = #selector(retryClipboardSync(_:))
+        clipboardSyncRetry.bezelStyle = .rounded
+        clipboardSyncRetry.controlSize = .small
+        clipboardSyncRetry.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+        clipboardSyncRetry.setContentCompressionResistancePriority(.required, for: .horizontal)
+        clipboardSyncRetry.identifier = .init("settings.clipboardHistory.syncRetry")
+
+        let caption = NSStackView(views: [clipboardSyncStatus, clipboardSyncRetry])
+        caption.alignment = .centerY
+        caption.spacing = 8
+        return featureRow(symbol: "icloud", title: syncText("iCloud sync"), toggle: clipboardSyncSwitch,
+            identifier: ControlIdentifier.clipboardSyncSwitch, captionView: caption)
+    }
+
     private func syncText(_ key: String) -> String { localizationBundle.localizedString(forKey: key, value: key, table: nil) }
     func applyClipboardSync(enabled: Bool, state: ClipboardSyncCoordinator.State, pauseNeedsRetry: Bool = false) {
         syncPauseNeedsRetry = pauseNeedsRetry
-        syncEnabled = enabled; syncState = state; clipboardSyncSwitch.state = enabled ? .on : .off
+        syncEnabled = enabled
+        syncState = state
+        clipboardSyncSwitch.state = enabled ? .on : .off
         let message: String
         switch state {
-        case .off: message = "Sync paused on this Mac."
+        case .off: message = "When resumed, saved history and pinboard changes will merge."
         case .starting: message = "Connecting to iCloud…"
-        case .syncing: message = "iCloud sync is enabled. Changes sync automatically."
+        case .syncing: message = "History and pinboard changes sync automatically."
         case .pausing: message = pauseNeedsRetry ? "Could not finish pausing. Retry to confirm sync has stopped." : "Pausing iCloud sync…"
         case .waitingAccount: message = "Sign in to iCloud to resume sync."
-        case .configurationError: message = "iCloud sync needs a matching signed profile and container."
+        case .configurationError: message = "iCloud sync is unavailable in this version."
         case .failed: message = "iCloud sync could not complete. Your local library is available."
         }
         clipboardSyncStatus.stringValue = syncText(message)
-        clipboardSyncRetry.isHidden = !pauseNeedsRetry && (!enabled || [.starting, .syncing, .pausing].contains(state))
+        let needsAttention = pauseNeedsRetry || [.waitingAccount, .configurationError, .failed].contains(state)
+        clipboardSyncStatus.textColor = needsAttention ? .systemOrange : .secondaryLabelColor
+        clipboardSyncRetry.isHidden = !(pauseNeedsRetry || (enabled && [.waitingAccount, .failed].contains(state)))
     }
     func restoreClipboardSyncAfterSaveFailure(enabled: Bool, state: ClipboardSyncCoordinator.State, pauseNeedsRetry: Bool) {
         applyClipboardSync(enabled: enabled, state: state, pauseNeedsRetry: pauseNeedsRetry)
         clipboardSyncStatus.stringValue = syncText("Could not save the iCloud sync setting.")
+        clipboardSyncStatus.textColor = .systemOrange
     }
     @objc private func changeClipboardSync(_ sender: NSSwitch) {
         let desired = sender.state == .on
@@ -705,7 +720,7 @@ final class SettingsViewController: NSViewController {
         return footer
     }
 
-    private func rowLabels(title: String, caption: String) -> NSStackView {
+    private func rowLabels(title: String, caption: String, captionView: NSView? = nil) -> NSStackView {
         let stack = NSStackView()
         stack.orientation = .vertical
         stack.alignment = .leading
@@ -716,12 +731,16 @@ final class SettingsViewController: NSViewController {
         titleLabel.font = .systemFont(ofSize: 14, weight: .medium)
         titleLabel.lineBreakMode = .byWordWrapping
         titleLabel.maximumNumberOfLines = 2
+        stack.addArrangedSubview(titleLabel)
+        if let captionView {
+            stack.addArrangedSubview(captionView)
+            return stack
+        }
         let captionLabel = NSTextField(labelWithString: caption)
         captionLabel.font = .systemFont(ofSize: 12)
         captionLabel.textColor = .secondaryLabelColor
         captionLabel.lineBreakMode = .byWordWrapping
         captionLabel.maximumNumberOfLines = 2
-        stack.addArrangedSubview(titleLabel)
         stack.addArrangedSubview(captionLabel)
         return stack
     }
