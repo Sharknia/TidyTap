@@ -38,7 +38,7 @@ assert_container_codesign_order() {
   # notarytool submission and atomic publication move.
   assert_before \
     '/usr/bin/codesign --force --sign "\$identity" --timestamp "\$candidate_dmg"' \
-    '/usr/bin/xcrun notarytool submit "\$candidate_dmg" --keychain-profile "\$notary_profile" --wait'
+    '/usr/bin/xcrun notarytool submit "\$candidate_dmg" "\$\{notary_credentials\[@\]\}" --wait'
   assert_before \
     '/usr/bin/codesign --force --sign "\$identity" --timestamp "\$candidate_dmg"' \
     'mv "\$publication_dir" "\$final_dir"'
@@ -72,12 +72,15 @@ fi
 
 assert_container_codesign_order
 
-if ! /usr/bin/grep -Fq 'notary_keychain=$(/usr/bin/security default-keychain -d user' "$release_script" || \
-  ! /usr/bin/grep -Fq 'notarytool history --keychain-profile "$notary_profile" --keychain "$notary_keychain"' "$release_script" || \
-  ! /usr/bin/grep -Fq 'notarytool submit "$candidate_dmg" --keychain-profile "$notary_profile" --wait --keychain "$notary_keychain"' "$release_script"; then
-  print -u2 -- "Notarization preflight and submission must use the same explicit default user keychain."
+if ! /usr/bin/grep -Fq 'notary_credentials=(--key "$notary_key" --key-id "$notary_key_id" --issuer "$notary_issuer_id")' "$release_script" || \
+  ! /usr/bin/grep -Fq 'notarytool history "${notary_credentials[@]}"' "$release_script" || \
+  ! /usr/bin/grep -Fq 'notarytool submit "$candidate_dmg" "${notary_credentials[@]}" --wait --output-format json' "$release_script"; then
+  print -u2 -- "Notarization preflight and submission must use the same App Store Connect team key."
   exit 1
 fi
+assert_before 'notary_status.*!= Accepted' '"Notarization stapling"'
+assert_before '"Notarization stapling"' '"Stapled ticket validation"'
+assert_before '"Stapled ticket validation"' '"Gatekeeper assessment"'
 
 if ! /usr/bin/grep -Fq 'Scripts/create-installer-dmg.sh' "$release_script" || \
   ! /usr/bin/grep -Fq -- '--source-directory "$project_root"' "$release_script"; then
@@ -121,7 +124,7 @@ assert_before 'Timestamp=.+' 'mv "\$publication_dir" "\$final_dir"'
 # artifact is executed.
 mutation_fixture=$(mktemp "${TMPDIR:-/tmp}/tidytap-release-order.XXXXXX")
 trap 'rm -f "$mutation_fixture"' EXIT
-print -- '/usr/bin/xcrun notarytool submit "$candidate_dmg" --keychain-profile "$notary_profile" --wait' > "$mutation_fixture"
+print -- '/usr/bin/xcrun notarytool submit "$candidate_dmg" "${notary_credentials[@]}" --wait --output-format json' > "$mutation_fixture"
 print -- '/usr/bin/codesign --force --sign "$identity" --timestamp "$candidate_dmg"' >> "$mutation_fixture"
 print -- 'mv "$publication_dir" "$final_dir"' >> "$mutation_fixture"
 if mutation_output=$(zsh "$0" --check-order "$mutation_fixture" 2>&1); then

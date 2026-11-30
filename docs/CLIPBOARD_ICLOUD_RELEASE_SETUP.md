@@ -37,4 +37,4 @@ python3 Scripts/verify-clipboard-cloudkit-configuration.py /검사할/TidyTap.ap
 
 두 번째 명령은 실제 앱 서명·entitlement·profile 메타데이터와 팀·기한·APNs를 검사한다. profile 원문은 출력하지 않는다. CMS 메타데이터 대조가 서버 동기화·Production 스키마·OS 실행 수용을 대신하지 않는다. 공개 release 스크립트와 artifact verifier에도 이 검사를 연결했다.
 
-실제 자원 설정·스키마 승격·서명 후보의 두 Mac 시험은 이번 자동 시험에 포함하지 않았다. 공개 릴리즈·설치본 교체도 수행하지 않는다. 기존 공증 프로필 `claude-session-notary`를 쓰는 공개 배포는 별도 릴리즈 요청에서 진행한다.
+2026-11-30에 `iCloud.com.sharknia.TidyTap`을 앱 ID에 연결하고 기록과 보관함 스키마를 Production에 배포했다. Developer ID로 서명한 설치본의 첫 전송과 비공개 데이터베이스에 저장된 기록·보관함 항목을 확인했다. 두 Mac 사이의 자동 수신과 서버 삭제는 아직 확인하지 않았다. 공개 배포의 서명·공증 절차는 [릴리즈 가이드](RELEASE.md)를 따른다.

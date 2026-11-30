@@ -9,7 +9,7 @@ Switch languages with Caps Lock, adjust your mouse wheel, use side buttons in Sa
 
 **[Download for Mac](https://github.com/Sharknia/TidyTap/releases/latest)** · [한국어](README.ko.md)
 
-0.3.0 implementation status (not released): recent-history/pinboard tabs, persistent pins, and optional iCloud sync are implemented in source. The panel opens on recent history; `⌘1`/`⌘2` switch tabs. Sync defaults to off and requires matching CloudKit signing, provisioning, and schema setup. [Implementation and validation](docs/CLIPBOARD_030_EXECUTION.md) · [iCloud release setup](docs/CLIPBOARD_ICLOUD_RELEASE_SETUP.md)
+0.3.0 adds a pinboard and optional iCloud sync for clipboard history. The panel opens on recent history. Use `⌘1` and `⌘2` to switch tabs, and `⌘,` to open Settings. iCloud sync is off by default. [Implementation and validation](docs/CLIPBOARD_030_EXECUTION.md)
 
 Apple silicon · macOS 15.1+ · English & Korean · [MIT license](LICENSE)
 

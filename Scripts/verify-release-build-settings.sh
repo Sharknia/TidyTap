@@ -41,8 +41,7 @@ if $require_local; then
 
   team_id=$(read_xcconfig_value TIDYTAP_DEVELOPMENT_TEAM "$local_config")
   identity=$(read_xcconfig_value TIDYTAP_DEVELOPER_ID_APPLICATION "$local_config")
-  notary_profile=$(read_xcconfig_value TIDYTAP_NOTARYTOOL_KEYCHAIN_PROFILE "$local_config")
-  if [[ ! "$team_id" =~ '^[A-Z0-9]{10}$' || -z "$identity" || -z "$notary_profile" ]]; then
+  if [[ ! "$team_id" =~ '^[A-Z0-9]{10}$' || -z "$identity" ]]; then
     print -u2 -- "Local signing configuration has missing or invalid values."
     exit 2
   fi

@@ -4,7 +4,7 @@
 
 **[Mac용 다운로드](https://github.com/Sharknia/TidyTap/releases/latest)** · [English](README.md)
 
-0.3.0 구현 상태(미배포): 최근 기록/보관함 탭과 고정 보존, 선택적인 iCloud 동기화 코드를 추가했습니다. 창은 최근 기록으로 열리고 `⌘1`/`⌘2`로 전환합니다. 동기화는 기본 OFF이며 실제 사용에는 별도의 CloudKit 서명·프로파일·스키마 구성이 필요합니다. [구현·검증 현황](docs/CLIPBOARD_030_EXECUTION.md) · [iCloud 릴리즈 구성](docs/CLIPBOARD_ICLOUD_RELEASE_SETUP.md)
+0.3.0에서 클립보드 보관함과 선택 가능한 iCloud 동기화를 추가했습니다. 창은 최근 기록으로 열립니다. `⌘1`과 `⌘2`로 탭을 전환하고 `⌘,`로 설정을 엽니다. iCloud 동기화는 기본으로 꺼져 있습니다. [구현·검증 현황](docs/CLIPBOARD_030_EXECUTION.md)
 
 Apple Silicon · macOS 15.1 이상 · 한국어·영어 · [MIT 라이선스](LICENSE)
 
