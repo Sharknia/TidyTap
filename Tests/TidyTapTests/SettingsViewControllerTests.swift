@@ -31,6 +31,56 @@ final class SettingsViewControllerTests: XCTestCase {
         XCTAssertTrue(panel.switchPane(.pinned)); XCTAssertEqual(panel.searchQuery, "pin")
     }
 
+    func testLibraryTabsDownsampleAndReuseThumbnailsForTheCurrentEntry() async throws {
+        func imageEntry(_ type: ClipboardImageType, width: Int, height: Int) throws -> ClipboardHistoryEntry {
+            let bitmap = try XCTUnwrap(NSBitmapImageRep(
+                bitmapDataPlanes: nil, pixelsWide: width, pixelsHigh: height, bitsPerSample: 8,
+                samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
+                bytesPerRow: 0, bitsPerPixel: 0
+            ))
+            memset(try XCTUnwrap(bitmap.bitmapData), 255, bitmap.bytesPerRow * height)
+            let data = try XCTUnwrap(bitmap.representation(using: type == .png ? .png : .tiff, properties: [:]))
+            struct Fixture: Encodable { let id: UUID; let copiedAt: Date; let content: ClipboardCapturedContent }
+            let fixture = Fixture(id: UUID(), copiedAt: Date(), content: .image(data: data, type: type))
+            return try PropertyListDecoder().decode(ClipboardHistoryEntry.self, from: PropertyListEncoder().encode(fixture))
+        }
+
+        let history = try imageEntry(.png, width: 3840, height: 2160)
+        let pin = try imageEntry(.tiff, width: 120, height: 240)
+        let panel = ClipboardHistoryPanelController()
+        panel.updateEntries(.init(entries: [history, pin], historyOrder: [history.id], pinnedOrder: [pin.id]))
+        let view = try XCTUnwrap(panel.panel.contentView)
+        view.layoutSubtreeIfNeeded()
+        let list = try XCTUnwrap(view.subviews.compactMap { ($0 as? NSScrollView)?.documentView as? NSTableView }.first)
+        func rowImage() -> NSImage? {
+            (list.view(atColumn: 0, row: 0, makeIfNecessary: true) as? NSTableCellView)?.imageView?.image
+        }
+        func thumbnail(width: Int, height: Int) async throws -> NSImage {
+            for _ in 0..<200 {
+                if let image = rowImage(),
+                   abs(image.size.width - CGFloat(width)) <= 1, abs(image.size.height - CGFloat(height)) <= 1 {
+                    return image
+                }
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            return try XCTUnwrap(nil, "Expected a thumbnail near \(width)×\(height) pixels")
+        }
+
+        XCTAssertNotNil(rowImage())
+        XCTAssertTrue(panel.switchPane(.pinned))
+        let pinnedThumbnail = try await thumbnail(width: 26, height: 52)
+        XCTAssertEqual(panel.selectedEntry?.content, pin.content)
+
+        XCTAssertTrue(panel.switchPane(.history))
+        let historyThumbnail = try await thumbnail(width: 52, height: 29)
+        XCTAssertEqual(panel.selectedEntry?.content, history.content)
+
+        XCTAssertTrue(panel.switchPane(.pinned))
+        XCTAssertTrue(rowImage() === pinnedThumbnail)
+        XCTAssertTrue(panel.switchPane(.history))
+        XCTAssertTrue(rowImage() === historyThumbnail)
+    }
+
     func testPinEditorRestoresFullDraftAndSelectsSavedPlainText() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("tidytap-pin-edit-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }

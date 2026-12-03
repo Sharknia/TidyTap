@@ -1,4 +1,5 @@
 import AppKit
+import ImageIO
 import TidyTapInputEngine
 
 private final class ClipboardHistoryRowView: NSTableRowView {
@@ -6,6 +7,10 @@ private final class ClipboardHistoryRowView: NSTableRowView {
         NSColor.controlAccentColor.withAlphaComponent(0.24).setFill()
         NSBezierPath(roundedRect: bounds.insetBy(dx: 3, dy: 2), xRadius: 8, yRadius: 8).fill()
     }
+}
+
+private final class ClipboardHistoryCellView: NSTableCellView {
+    var entryID: UUID?
 }
 
 private final class ClipboardHistoryTableView: NSTableView {
@@ -131,6 +136,19 @@ final class ClipboardHistoryPanelController: NSObject, NSTableViewDataSource, NS
     private let contentFilter = NSSegmentedControl()
     private let listScroll = NSScrollView()
     private let tableView = ClipboardHistoryTableView()
+    private let thumbnailPlaceholder = NSImage(systemSymbolName: "photo", accessibilityDescription: nil)
+    private let thumbnails: NSCache<NSUUID, NSImage> = {
+        let cache = NSCache<NSUUID, NSImage>()
+        cache.countLimit = 256
+        return cache
+    }()
+    private let thumbnailQueue: OperationQueue = {
+        let queue = OperationQueue()
+        queue.qualityOfService = .userInitiated
+        queue.maxConcurrentOperationCount = 2
+        return queue
+    }()
+    private var pendingThumbnails = Set<UUID>()
     private let textPreview = NSTextView()
     private let textScroll = NSScrollView()
     private let imagePreview = NSImageView()
@@ -582,8 +600,10 @@ final class ClipboardHistoryPanelController: NSObject, NSTableViewDataSource, NS
 
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
         guard filtered.indices.contains(row) else { return nil }
+        let entry = filtered[row]
         let identifier = NSUserInterfaceItemIdentifier("clipboard.history.row")
-        let cell = tableView.makeView(withIdentifier: identifier, owner: self) as? NSTableCellView ?? NSTableCellView()
+        let cell = tableView.makeView(withIdentifier: identifier, owner: self) as? ClipboardHistoryCellView
+            ?? ClipboardHistoryCellView()
         if cell.textField == nil {
             let icon = NSImageView()
             icon.translatesAutoresizingMaskIntoConstraints = false
@@ -616,8 +636,9 @@ final class ClipboardHistoryPanelController: NSObject, NSTableViewDataSource, NS
             cell.textField = label
             cell.identifier = identifier
         }
-        cell.subviews.first { $0.identifier?.rawValue == "clipboard.row.pin" }?.isHidden = !library.pinnedOrder.contains(filtered[row].id)
-        switch filtered[row].content {
+        cell.entryID = entry.id
+        cell.subviews.first { $0.identifier?.rawValue == "clipboard.row.pin" }?.isHidden = !library.pinnedOrder.contains(entry.id)
+        switch entry.content {
         case .text(let plain, _, _):
             cell.imageView?.image = NSImage(systemSymbolName: "doc.text", accessibilityDescription: nil)?
                 .withSymbolConfiguration(.init(pointSize: 16, weight: .regular))
@@ -625,10 +646,44 @@ final class ClipboardHistoryPanelController: NSObject, NSTableViewDataSource, NS
             let singleLine = String(summary).replacingOccurrences(of: "\n", with: " ")
             cell.textField?.stringValue = summary.endIndex == plain.endIndex ? singleLine : singleLine + "…"
         case .image(let data, _):
-            cell.imageView?.image = NSImage(data: data)
+            cell.imageView?.image = rowThumbnail(for: entry.id, data: data)
             cell.textField?.stringValue = text("Image")
         }
         return cell
+    }
+
+    private func rowThumbnail(for id: UUID, data: Data) -> NSImage? {
+        if let thumbnail = thumbnails.object(forKey: id as NSUUID) { return thumbnail }
+        if pendingThumbnails.insert(id).inserted {
+            thumbnailQueue.addOperation { [weak self] in
+                let thumbnail = Self.decodeRowThumbnail(data)
+                DispatchQueue.main.async { [weak self] in
+                    self?.installThumbnail(thumbnail, for: id)
+                }
+            }
+        }
+        return thumbnailPlaceholder
+    }
+
+    private nonisolated static func decodeRowThumbnail(_ data: Data) -> CGImage? {
+        guard let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary)
+        else { return nil }
+        return CGImageSourceCreateThumbnailAtIndex(source, 0, [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceThumbnailMaxPixelSize: 52 // 26 pt at Retina scale.
+        ] as CFDictionary)
+    }
+
+    private func installThumbnail(_ image: CGImage?, for id: UUID) {
+        pendingThumbnails.remove(id)
+        guard let thumbnail = image.map({ NSImage(cgImage: $0, size: .zero) }) ?? thumbnailPlaceholder else { return }
+        thumbnails.setObject(thumbnail, forKey: id as NSUUID)
+        tableView.enumerateAvailableRowViews { rowView, _ in
+            guard let cell = rowView.view(atColumn: 0) as? ClipboardHistoryCellView, cell.entryID == id else { return }
+            cell.imageView?.image = thumbnail
+        }
     }
 
     func tableViewSelectionDidChange(_ notification: Notification) {
