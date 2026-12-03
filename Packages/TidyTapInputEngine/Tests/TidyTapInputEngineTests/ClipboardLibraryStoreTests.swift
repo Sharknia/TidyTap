@@ -21,6 +21,19 @@ final class ClipboardLibraryStoreTests: XCTestCase {
     }
     private func text(_ value: String) -> ClipboardCapturedContent { .text(plain: value, rtf: nil, html: nil) }
 
+    func testBackgroundRefreshRejectsThePreviousAccountRoute() async throws {
+        let router = try router()
+        let handle = try ClipboardLibraryHandle(router: router)
+        _ = try handle.add(text("Old account"), copiedAt: now)
+        _ = try router.activateAccount(String(repeating: "a", count: 64))
+        do {
+            _ = try await handle.snapshotForRefresh(now: now)
+            XCTFail("An old panel must not read after its account generation changes")
+        } catch {
+            XCTAssertEqual(error as? ClipboardLibraryStore.StoreError, .staleRoute)
+        }
+    }
+
     func testPinEditReplacesThePinAtItsOriginalPositionAndPreservesHistory() throws {
         let library = try store(limit: 2)
         let rich = ClipboardCapturedContent.text(plain: "Cafe\u{301}", rtf: Data("rich".utf8), html: nil)

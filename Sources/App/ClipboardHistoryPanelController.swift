@@ -1,6 +1,26 @@
 import AppKit
 import ImageIO
+import OSLog
 import TidyTapInputEngine
+
+enum ClipboardHistoryDiagnostics {
+    static let log = Logger(subsystem: TidyTapProduct.appBundleIdentifier, category: "clipboard-performance")
+
+    static func milliseconds(from start: TimeInterval, to end: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Int {
+        Int((max(0, end - start) * 1_000).rounded())
+    }
+}
+
+private final class ClipboardHistoryImagePreview: NSImageView {
+    override func draw(_ dirtyRect: NSRect) {
+        let started = ProcessInfo.processInfo.systemUptime
+        super.draw(dirtyRect)
+        let duration = ClipboardHistoryDiagnostics.milliseconds(from: started)
+        if duration >= 16 {
+            ClipboardHistoryDiagnostics.log.notice("image_preview_draw ms=\(duration, privacy: .public)")
+        }
+    }
+}
 
 private final class ClipboardHistoryRowView: NSTableRowView {
     override func drawSelection(in dirtyRect: NSRect) {
@@ -107,8 +127,12 @@ final class ClipboardHistoryPanelController: NSObject, NSTableViewDataSource, NS
         var committedID: UUID?
     }
     private(set) var pane: Pane = .history
+    private var paneSwitchSequence = 0
     private var paneStates = [Pane: PaneState]()
-    private var library = LibrarySnapshot(entries: [], historyOrder: [], pinnedOrder: [])
+    private(set) var libraryRevision = 0
+    private var library = LibrarySnapshot(entries: [], historyOrder: [], pinnedOrder: []) {
+        didSet { libraryRevision &+= 1 }
+    }
     private let localizationBundle: Bundle
     private let onOpenSettings: (() -> Void)?
     private let scopeControl = NSSegmentedControl()
@@ -151,7 +175,19 @@ final class ClipboardHistoryPanelController: NSObject, NSTableViewDataSource, NS
     private var pendingThumbnails = Set<UUID>()
     private let textPreview = NSTextView()
     private let textScroll = NSScrollView()
-    private let imagePreview = NSImageView()
+    private let imagePreview = ClipboardHistoryImagePreview()
+    private let previewImages: NSCache<NSUUID, NSImage> = {
+        let cache = NSCache<NSUUID, NSImage>()
+        cache.countLimit = 6
+        return cache
+    }()
+    private let previewQueue: OperationQueue = {
+        let queue = OperationQueue()
+        queue.qualityOfService = .userInitiated
+        queue.maxConcurrentOperationCount = 1
+        return queue
+    }()
+    private var previewEntryID: UUID?
     private let emptyStateLabel = NSTextField(labelWithString: "")
     private let previousAttempt = NSTextField(labelWithString: "")
     private var previousAttemptHeight: NSLayoutConstraint!
@@ -258,15 +294,32 @@ final class ClipboardHistoryPanelController: NSObject, NSTableViewDataSource, NS
 
     @discardableResult
     func switchPane(_ next: Pane) -> Bool {
-        guard !editingPin else { scopeControl.selectedSegment = pane.rawValue; return false }
-        guard next != pane else { return true }
-        let responder = panel.firstResponder
-        let editor = responder as? NSTextView
-        if panel.isVisible && (!panel.makeFirstResponder(nil) || editor?.hasMarkedText() == true) {
+        guard next != pane || editingPin else { return true }
+        let isVisible = panel.isVisible
+        let started = ProcessInfo.processInfo.systemUptime
+        let requestedPane = next.rawValue
+        paneSwitchSequence &+= 1
+        let switchID = paneSwitchSequence
+        let log = ClipboardHistoryDiagnostics.log
+        if isVisible {
+            let inputAge = NSApp.currentEvent.map { ClipboardHistoryDiagnostics.milliseconds(from: $0.timestamp, to: started) } ?? -1
+            log.notice("pane_switch_start id=\(switchID, privacy: .public) target=\(requestedPane, privacy: .public) input_age_ms=\(inputAge, privacy: .public)")
+        }
+        guard !editingPin else {
             scopeControl.selectedSegment = pane.rawValue
-            if let responder { panel.makeFirstResponder(responder) }
+            if isVisible { log.notice("pane_switch_blocked id=\(switchID, privacy: .public) reason=editing") }
             return false
         }
+        let responder = panel.firstResponder
+        let editor = responder as? NSTextView
+        if isVisible && (!panel.makeFirstResponder(nil) || editor?.hasMarkedText() == true) {
+            scopeControl.selectedSegment = pane.rawValue
+            if let responder { panel.makeFirstResponder(responder) }
+            let duration = ClipboardHistoryDiagnostics.milliseconds(from: started)
+            log.notice("pane_switch_blocked id=\(switchID, privacy: .public) reason=focus_or_ime ms=\(duration, privacy: .public)")
+            return false
+        }
+        let focusReleased = ProcessInfo.processInfo.systemUptime
         let currentID: UUID?
         if isFiltering, let inFlightSelection {
             switch inFlightSelection {
@@ -286,7 +339,24 @@ final class ClipboardHistoryPanelController: NSObject, NSTableViewDataSource, NS
         pendingScroll = state?.scroll ?? .zero
         let candidate = state?.selection ?? currentID
         applyFilter(selection: candidate.map(SelectionTarget.id) ?? defaultSearchSelection())
-        if panel.isVisible { panel.makeFirstResponder(imagesOnly ? contentFilter : searchField) }
+        if isVisible {
+            let listUpdated = ProcessInfo.processInfo.systemUptime
+            panel.makeFirstResponder(imagesOnly ? contentFilter : searchField)
+            let focusRelease = ClipboardHistoryDiagnostics.milliseconds(from: started, to: focusReleased)
+            let list = ClipboardHistoryDiagnostics.milliseconds(from: focusReleased, to: listUpdated)
+            let focusRestore = ClipboardHistoryDiagnostics.milliseconds(from: listUpdated)
+            let pending = pendingThumbnails.count
+            let rows = filtered.count
+            let searching = isFiltering
+            log.notice("pane_switch_applied id=\(switchID, privacy: .public) focus_release_ms=\(focusRelease, privacy: .public) list_ms=\(list, privacy: .public) focus_restore_ms=\(focusRestore, privacy: .public) rows=\(rows, privacy: .public) pending_thumbnails=\(pending, privacy: .public) searching=\(searching, privacy: .public)")
+            // The main loop becoming idle measures queued UI work, independent of the compositor.
+            if let observer = CFRunLoopObserverCreateWithHandler(nil, CFRunLoopActivity.beforeWaiting.rawValue, false, CFIndex.max, { _, _ in
+                let duration = ClipboardHistoryDiagnostics.milliseconds(from: started)
+                log.notice("pane_switch_main_idle id=\(switchID, privacy: .public) ms=\(duration, privacy: .public)")
+            }) {
+                CFRunLoopAddObserver(CFRunLoopGetMain(), observer, .commonModes)
+            }
+        }
         return true
     }
     @objc private func changePane(_ sender: NSSegmentedControl) { _ = switchPane(Pane(rawValue: sender.selectedSegment) ?? .history) }
@@ -352,6 +422,7 @@ final class ClipboardHistoryPanelController: NSObject, NSTableViewDataSource, NS
 
     func close(restorePreviousApp: Bool = true) {
         hidePinEditor()
+        hideImagePreview()
         editStore = nil
         searchGeneration &+= 1
         searchTask?.cancel()
@@ -656,7 +727,7 @@ final class ClipboardHistoryPanelController: NSObject, NSTableViewDataSource, NS
         if let thumbnail = thumbnails.object(forKey: id as NSUUID) { return thumbnail }
         if pendingThumbnails.insert(id).inserted {
             thumbnailQueue.addOperation { [weak self] in
-                let thumbnail = Self.decodeRowThumbnail(data)
+                let thumbnail = Self.decodeThumbnail(data, maxPixelSize: 52)
                 DispatchQueue.main.async { [weak self] in
                     self?.installThumbnail(thumbnail, for: id)
                 }
@@ -665,14 +736,14 @@ final class ClipboardHistoryPanelController: NSObject, NSTableViewDataSource, NS
         return thumbnailPlaceholder
     }
 
-    private nonisolated static func decodeRowThumbnail(_ data: Data) -> CGImage? {
+    private nonisolated static func decodeThumbnail(_ data: Data, maxPixelSize: Int) -> CGImage? {
         guard let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary)
         else { return nil }
         return CGImageSourceCreateThumbnailAtIndex(source, 0, [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceCreateThumbnailWithTransform: true,
             kCGImageSourceShouldCacheImmediately: true,
-            kCGImageSourceThumbnailMaxPixelSize: 52 // 26 pt at Retina scale.
+            kCGImageSourceThumbnailMaxPixelSize: maxPixelSize
         ] as CFDictionary)
     }
 
@@ -683,6 +754,44 @@ final class ClipboardHistoryPanelController: NSObject, NSTableViewDataSource, NS
         tableView.enumerateAvailableRowViews { rowView, _ in
             guard let cell = rowView.view(atColumn: 0) as? ClipboardHistoryCellView, cell.entryID == id else { return }
             cell.imageView?.image = thumbnail
+        }
+    }
+
+    private func showImagePreview(for id: UUID, data: Data) {
+        imagePreview.isHidden = false
+        guard previewEntryID != id else { return }
+        previewEntryID = id
+        previewQueue.cancelAllOperations()
+        if let cached = previewImages.object(forKey: id as NSUUID) {
+            imagePreview.image = cached
+            return
+        }
+
+        imagePreview.image = thumbnailPlaceholder
+        let started = ProcessInfo.processInfo.systemUptime
+        previewQueue.addOperation { [weak self] in
+            // The preview is under 500 pt on the widest panel.
+            let image = Self.decodeThumbnail(data, maxPixelSize: 1024)
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                let preview = image.map { NSImage(cgImage: $0, size: .zero) } ?? self.thumbnailPlaceholder
+                if let preview { self.previewImages.setObject(preview, forKey: id as NSUUID) }
+                guard self.previewEntryID == id else { return }
+                self.imagePreview.image = preview
+                if self.panel.isVisible {
+                    let duration = ClipboardHistoryDiagnostics.milliseconds(from: started)
+                    ClipboardHistoryDiagnostics.log.notice("image_preview_ready ms=\(duration, privacy: .public)")
+                }
+            }
+        }
+    }
+
+    private func hideImagePreview() {
+        imagePreview.isHidden = true
+        if previewEntryID != nil {
+            previewEntryID = nil
+            previewQueue.cancelAllOperations()
+            imagePreview.image = nil
         }
     }
 
@@ -977,6 +1086,7 @@ final class ClipboardHistoryPanelController: NSObject, NSTableViewDataSource, NS
         }
 
         isFiltering = true
+        let started = ProcessInfo.processInfo.systemUptime
         filtered = []
         tableView.reloadData()
         updatePreview()
@@ -993,6 +1103,11 @@ final class ClipboardHistoryPanelController: NSObject, NSTableViewDataSource, NS
                 self.searchTask = nil
                 self.isFiltering = false
                 self.finishFilter(self.entries.filter { matching.contains($0.id) }, selection: selection)
+                if self.panel.isVisible {
+                    let duration = ClipboardHistoryDiagnostics.milliseconds(from: started)
+                    let rows = self.filtered.count
+                    ClipboardHistoryDiagnostics.log.notice("background_search_applied ms=\(duration, privacy: .public) rows=\(rows, privacy: .public)")
+                }
             }
         }
     }
@@ -1044,7 +1159,7 @@ final class ClipboardHistoryPanelController: NSObject, NSTableViewDataSource, NS
         if editingPin, let draft = pinDraft {
             pinButton.isHidden = true
             deleteButton.isHidden = true
-            imagePreview.isHidden = true
+            hideImagePreview()
             emptyStateLabel.isHidden = true
             textScroll.isHidden = false
             if case .text(_, let rtf, let html) = draft.source.entry.content, rtf != nil || html != nil,
@@ -1059,7 +1174,7 @@ final class ClipboardHistoryPanelController: NSObject, NSTableViewDataSource, NS
         guard filtered.indices.contains(tableView.selectedRow) else {
             deleteButton.isEnabled = false; pinButton.isEnabled = false; deleteButton.isHidden = pane == .pinned
             footer.stringValue = ""
-            imagePreview.isHidden = true
+            hideImagePreview()
             textScroll.isHidden = true
             textPreview.string = pane == .pinned && entries.isEmpty ? text("Pinboard is empty. Pin an item from recent history.") : isFiltering
                 ? text("Searching copied text…")
@@ -1076,22 +1191,22 @@ final class ClipboardHistoryPanelController: NSObject, NSTableViewDataSource, NS
         }
         deleteButton.isHidden = pane == .pinned
         deleteButton.isEnabled = pendingMutation == nil; pinButton.isEnabled = pendingMutation == nil
-        let pinned = library.pinnedOrder.contains(filtered[tableView.selectedRow].id)
+        let entry = filtered[tableView.selectedRow]
+        let pinned = library.pinnedOrder.contains(entry.id)
         pinButton.title = text(pinned ? "Unpin" : "Pin to pinboard")
         emptyStateLabel.isHidden = true
-        switch filtered[tableView.selectedRow].content {
+        switch entry.content {
         case .text(let plain, _, _):
             footer.stringValue = pasteFormattedByDefault
                 ? text("Paste formatted ↵  ·  Plain ⇧↵")
                 : text("Paste plain ↵  ·  Formatted ⇧↵")
-            imagePreview.isHidden = true
+            hideImagePreview()
             textScroll.isHidden = false
             let preview = plain.prefix(Self.textPreviewCharacterLimit)
             textPreview.string = preview.endIndex == plain.endIndex ? plain : "\(preview)\n…"
         case .image(let data, _):
             footer.stringValue = text("Paste image ↵")
-            imagePreview.image = NSImage(data: data)
-            imagePreview.isHidden = false
+            showImagePreview(for: entry.id, data: data)
             textScroll.isHidden = true
         }
     }

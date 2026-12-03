@@ -9,7 +9,7 @@ public protocol ClipboardHistoryStoring: AnyObject {
     func recordOversizedCopy(changeCount: Int) throws
 }
 
-public struct ClipboardLibrarySnapshot: Equatable {
+public struct ClipboardLibrarySnapshot: Equatable, Sendable {
     public let entries: [ClipboardHistoryEntry]
     public let historyOrder: [UUID]
     public let pinnedOrder: [UUID]
@@ -36,16 +36,16 @@ public final class ClipboardLibraryStore: ClipboardHistoryStoring {
         case committed(id: UUID, snapshot: ClipboardLibrarySnapshot?)
     }
     public let directory: URL
-    public static let fileName = "library.sqlite"
+    public nonisolated static let fileName = "library.sqlite"
     private let container: NSPersistentContainer
-    private var context: NSManagedObjectContext { container.viewContext }
+    private let context: NSManagedObjectContext
     private let retention: TimeInterval
     private let maximumEntries: Int
     private let maximumBytes: Int
     private let maximumItemBytes: Int
     private struct Row { let object: NSManagedObject; let entry: ClipboardHistoryEntry; let timestamp: Date }
 
-    public static func managedObjectModel() -> NSManagedObjectModel {
+    public nonisolated static func managedObjectModel() -> NSManagedObjectModel {
         let model = NSManagedObjectModel()
         model.versionIdentifiers = ["TidyTapClipboardLibrary.v1"]
         model.entities = ["LibraryHistory", "LibraryPin"].map { name in
@@ -64,8 +64,14 @@ public final class ClipboardLibraryStore: ClipboardHistoryStoring {
         return model
     }
 
-    public init(directory: URL, retention: TimeInterval, maximumEntries: Int,
-                maximumBytes: Int, maximumItemBytes: Int) throws {
+    public convenience init(directory: URL, retention: TimeInterval, maximumEntries: Int,
+                            maximumBytes: Int, maximumItemBytes: Int) throws {
+        try self.init(directory: directory, retention: retention, maximumEntries: maximumEntries,
+                      maximumBytes: maximumBytes, maximumItemBytes: maximumItemBytes, background: false)
+    }
+
+    fileprivate nonisolated init(directory: URL, retention: TimeInterval, maximumEntries: Int,
+                                 maximumBytes: Int, maximumItemBytes: Int, background: Bool) throws {
         guard retention > 0, maximumEntries > 0, maximumBytes >= maximumItemBytes, maximumItemBytes > 0 else {
             throw ClipboardHistoryStore.StoreError.invalidPolicy
         }
@@ -87,12 +93,20 @@ public final class ClipboardLibraryStore: ClipboardHistoryStoring {
         var failure: Error?
         container.loadPersistentStores { _, error in failure = error }
         if let failure { throw failure }
-        container.viewContext.transactionAuthor = "local-\(getpid())"
-        container.viewContext.undoManager = nil
+        let context = background ? container.newBackgroundContext() : container.viewContext
+        self.context = context
+        context.performAndWait {
+            context.transactionAuthor = "local-\(getpid())"
+            context.undoManager = nil
+        }
         try secureFiles()
     }
 
-    public static func logicalID(for content: ClipboardCapturedContent) throws -> UUID {
+    fileprivate nonisolated func onContextQueue<T: Sendable>(_ body: @Sendable () throws -> T) rethrows -> T {
+        try context.performAndWait(body)
+    }
+
+    public nonisolated static func logicalID(for content: ClipboardCapturedContent) throws -> UUID {
         // 인코더 구현/OS 버전과 무관하게 같은 콘텐츠가 같은 ID가 되도록 길이를 명시한다.
         var hash = SHA256()
         hash.update(data: Data("TidyTap.ClipboardContent.v1".utf8))
@@ -134,12 +148,17 @@ public final class ClipboardLibraryStore: ClipboardHistoryStoring {
     }
 
     public func snapshot(now: Date = Date()) throws -> ClipboardLibrarySnapshot {
+        try readAndPruneSnapshot(now: now)
+    }
+
+    // Call on the owning context's queue.
+    fileprivate nonisolated func readAndPruneSnapshot(now: Date) throws -> ClipboardLibrarySnapshot {
         context.reset()
         try prune(now: now); try commit()
         return try readSnapshot()
     }
 
-    fileprivate func readSnapshot() throws -> ClipboardLibrarySnapshot {
+    fileprivate nonisolated func readSnapshot() throws -> ClipboardLibrarySnapshot {
         let histories = latest(try rows("LibraryHistory"))
         let pins = latest(try rows("LibraryPin"))
         let historyOrder = histories.map { $0.entry.id }
@@ -245,14 +264,14 @@ public final class ClipboardLibraryStore: ClipboardHistoryStoring {
     public func recordOversizedCopy(changeCount: Int) throws {
         try Self.secureWrite(Data(String(changeCount).utf8), to: directory.appendingPathComponent("last-oversized-copy"))
     }
-    public func oversizedCopyChangeCount() -> Int? {
+    public nonisolated func oversizedCopyChangeCount() -> Int? {
         let url = directory.appendingPathComponent("last-oversized-copy")
         guard (try? Self.rejectSymlink(url)) != nil, let data = try? Data(contentsOf: url),
               let string = String(data: data, encoding: .utf8) else { return nil }
         return Int(string)
     }
 
-    func importLegacy(_ entries: [ClipboardHistoryEntry]) throws {
+    nonisolated func importLegacy(_ entries: [ClipboardHistoryEntry]) throws {
         context.reset()
         do {
             for entry in entries {
@@ -273,7 +292,7 @@ public final class ClipboardLibraryStore: ClipboardHistoryStoring {
         do { try commit() } catch { context.rollback(); throw error }
     }
 
-    private func rows(_ entity: String, id: UUID? = nil) throws -> [Row] {
+    private nonisolated func rows(_ entity: String, id: UUID? = nil) throws -> [Row] {
         let request = NSFetchRequest<NSManagedObject>(entityName: entity)
         if let id { request.predicate = NSPredicate(format: "id == %@", id as NSUUID) }
         return try context.fetch(request).compactMap { object in
@@ -285,20 +304,20 @@ public final class ClipboardLibraryStore: ClipboardHistoryStoring {
             return Row(object: object, entry: entry, timestamp: timestamp)
         }
     }
-    private func latest(_ rows: [Row]) -> [Row] {
+    private nonisolated func latest(_ rows: [Row]) -> [Row] {
         var selected = [UUID: Row]()
         for row in rows where selected[row.entry.id].map({ $0.timestamp < row.timestamp }) ?? true { selected[row.entry.id] = row }
         return selected.values.sorted { $0.timestamp == $1.timestamp ? $0.entry.id.uuidString > $1.entry.id.uuidString : $0.timestamp > $1.timestamp }
     }
-    private func put(_ entry: ClipboardHistoryEntry, entity: String, timestamp: Date, existing: [Row]) throws {
+    private nonisolated func put(_ entry: ClipboardHistoryEntry, entity: String, timestamp: Date, existing: [Row]) throws {
         let objects = existing.isEmpty ? [NSEntityDescription.insertNewObject(forEntityName: entity, into: context)] : existing.map(\.object)
         let payload = try encoded(entry)
         for object in objects { object.setValue(entry.id, forKey: "id"); object.setValue(payload, forKey: "payload"); object.setValue(timestamp, forKey: "timestamp") }
     }
-    private func encoded(_ entry: ClipboardHistoryEntry) throws -> Data {
+    private nonisolated func encoded(_ entry: ClipboardHistoryEntry) throws -> Data {
         let encoder = PropertyListEncoder(); encoder.outputFormat = .binary; return try encoder.encode(entry)
     }
-    private func prune(now: Date) throws {
+    private nonisolated func prune(now: Date) throws {
         let all = try rows("LibraryHistory")
         let valid = all.filter { now.timeIntervalSince($0.timestamp) < retention }
         var allowed = Set<UUID>(); var bytes = 0
@@ -308,9 +327,9 @@ public final class ClipboardLibraryStore: ClipboardHistoryStoring {
         }
         for row in all where !allowed.contains(row.entry.id) || now.timeIntervalSince(row.timestamp) >= retention { context.delete(row.object) }
     }
-    private func commit() throws { if context.hasChanges { try context.save() }; try secureFiles() }
-    private func secureFiles() throws { try Self.secureTree(directory) }
-    private static func secureTree(_ directory: URL) throws {
+    private nonisolated func commit() throws { if context.hasChanges { try context.save() }; try secureFiles() }
+    private nonisolated func secureFiles() throws { try Self.secureTree(directory) }
+    private nonisolated static func secureTree(_ directory: URL) throws {
         for url in FileManager.default.enumerator(at: directory, includingPropertiesForKeys: [.isDirectoryKey])?.allObjects as? [URL] ?? [] {
             try Self.rejectSymlink(url)
             let isDirectory = try url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory == true
@@ -321,15 +340,15 @@ public final class ClipboardLibraryStore: ClipboardHistoryStoring {
         let url = directory.appendingPathComponent(name); try Self.rejectSymlink(url)
         if FileManager.default.fileExists(atPath: url.path) { try FileManager.default.removeItem(at: url) }
     }
-    static func rejectSymlink(_ url: URL) throws {
+    nonisolated static func rejectSymlink(_ url: URL) throws {
         if (try? url.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == true { throw StoreError.invalidPath }
     }
-    static func prepareDirectory(_ url: URL) throws {
+    nonisolated static func prepareDirectory(_ url: URL) throws {
         try rejectSymlink(url)
         try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: url.path)
     }
-    static func secureWrite(_ data: Data, to url: URL) throws {
+    nonisolated static func secureWrite(_ data: Data, to url: URL) throws {
         try rejectSymlink(url)
         let temporary = url.deletingLastPathComponent().appendingPathComponent(".write-\(UUID())")
         let fd = open(temporary.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
@@ -350,7 +369,7 @@ public final class ClipboardLibraryStore: ClipboardHistoryStoring {
 
 @MainActor
 public final class ClipboardLibraryRouter: ClipboardHistoryStoring {
-    public struct Route: Codable, Equatable {
+    public struct Route: Codable, Equatable, Sendable {
         public let folder: String; public let generation: UUID
         public init(folder: String, generation: UUID) { self.folder = folder; self.generation = generation }
     }
@@ -399,12 +418,27 @@ public final class ClipboardLibraryRouter: ClipboardHistoryStoring {
         try withStore { try $0.add(content, copiedAt: copiedAt) }
     }
     public func recordOversizedCopy(changeCount: Int) throws { try withStore { try $0.recordOversizedCopy(changeCount: changeCount) } }
-    private func makeStore(_ folder: String) throws -> ClipboardLibraryStore {
+    fileprivate func snapshotForRefresh(route: Route, now: Date) async throws -> (snapshot: ClipboardLibrarySnapshot, oversizedCount: Int?) {
+        try await Task.detached(priority: .userInitiated) {
+            try self.locked {
+                guard try self.routing().active == route else { throw ClipboardLibraryStore.StoreError.staleRoute }
+                let store = try self.makeStore(route.folder, background: true)
+                return try store.onContextQueue {
+                    assert(!Thread.isMainThread, "Clipboard refresh must read payloads off the main thread")
+                    if route.folder == "local" { try self.migrate(store) }
+                    return (try store.readAndPruneSnapshot(now: now), store.oversizedCopyChangeCount())
+                }
+            }
+        }.value
+    }
+
+    private nonisolated func makeStore(_ folder: String, background: Bool = false) throws -> ClipboardLibraryStore {
         guard folder == "local" || Self.validAccount(folder) else { throw ClipboardLibraryStore.StoreError.invalidPath }
         return try ClipboardLibraryStore(directory: root.appendingPathComponent(folder, isDirectory: true), retention: retention,
-                                  maximumEntries: maximumEntries, maximumBytes: maximumBytes, maximumItemBytes: maximumItemBytes)
+                                  maximumEntries: maximumEntries, maximumBytes: maximumBytes,
+                                  maximumItemBytes: maximumItemBytes, background: background)
     }
-    private func routing() throws -> Routing {
+    private nonisolated func routing() throws -> Routing {
         let url = root.appendingPathComponent("routing.json"); try ClipboardLibraryStore.rejectSymlink(url)
         if FileManager.default.fileExists(atPath: url.path) {
             try protectPrivateFile(url)
@@ -414,7 +448,7 @@ public final class ClipboardLibraryRouter: ClipboardHistoryStoring {
         try ClipboardLibraryStore.secureWrite(JSONEncoder().encode(initial), to: url)
         return initial
     }
-    private func migrate(_ store: ClipboardLibraryStore) throws {
+    private nonisolated func migrate(_ store: ClipboardLibraryStore) throws {
         let marker = root.appendingPathComponent("legacy-imported")
         try ClipboardLibraryStore.rejectSymlink(marker)
         if FileManager.default.fileExists(atPath: marker.path) {
@@ -437,20 +471,20 @@ public final class ClipboardLibraryRouter: ClipboardHistoryStoring {
         }
         try ClipboardLibraryStore.secureWrite(Data("complete".utf8), to: marker)
     }
-    private func protectPrivateFile(_ url: URL) throws {
+    private nonisolated func protectPrivateFile(_ url: URL) throws {
         try ClipboardLibraryStore.rejectSymlink(url)
         guard try FileManager.default.attributesOfItem(atPath: url.path)[.type] as? FileAttributeType == .typeRegular else {
             throw ClipboardLibraryStore.StoreError.invalidPath
         }
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
     }
-    private func locked<T>(_ body: () throws -> T) throws -> T {
+    private nonisolated func locked<T>(_ body: () throws -> T) throws -> T {
         let fd = open(root.appendingPathComponent("routing.lock").path, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0o600)
         guard fd >= 0 else { throw ClipboardLibraryStore.StoreError.invalidPath }
         defer { close(fd) }; guard flock(fd, LOCK_EX) == 0 else { throw ClipboardLibraryStore.StoreError.invalidPath }
         defer { flock(fd, LOCK_UN) }; return try body()
     }
-    private static func validAccount(_ value: String) -> Bool { value.count == 64 && value.allSatisfy { $0.isHexDigit && $0.isASCII } }
+    private nonisolated static func validAccount(_ value: String) -> Bool { value.count == 64 && value.allSatisfy { $0.isHexDigit && $0.isASCII } }
 }
 
 @MainActor
@@ -459,6 +493,9 @@ public final class ClipboardLibraryHandle: ClipboardHistoryStoring {
     public let route: ClipboardLibraryRouter.Route
     public init(router: ClipboardLibraryRouter) throws { self.router = router; route = try router.currentRoute() }
     public func snapshot(now: Date = Date()) throws -> ClipboardLibrarySnapshot { try router.withStore(route: route) { try $0.snapshot(now: now) } }
+    public func snapshotForRefresh(now: Date = Date()) async throws -> (snapshot: ClipboardLibrarySnapshot, oversizedCount: Int?) {
+        try await router.snapshotForRefresh(route: route, now: now)
+    }
     public func entries(now: Date = Date()) throws -> [ClipboardHistoryEntry] { try router.withStore(route: route) { try $0.entries(now: now) } }
     public func entry(id: UUID, now: Date = Date()) throws -> ClipboardHistoryEntry? { try router.withStore(route: route) { try $0.entry(id: id, now: now) } }
     @discardableResult public func add(_ content: ClipboardCapturedContent, copiedAt: Date = Date()) throws -> ClipboardHistoryEntry {
