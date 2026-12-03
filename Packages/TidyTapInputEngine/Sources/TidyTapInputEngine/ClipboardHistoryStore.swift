@@ -1,7 +1,7 @@
 import Darwin
 import Foundation
 
-public struct ClipboardHistoryEntry: Codable, Equatable {
+public struct ClipboardHistoryEntry: Codable, Equatable, Sendable {
     public let id: UUID
     /// Recency timestamp; refreshed when a history paste is requested.
     public let copiedAt: Date
