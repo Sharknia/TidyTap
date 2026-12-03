@@ -191,7 +191,7 @@ enum SettingsSnapshotRenderer {
             .deletingLastPathComponent()
     }
 
-    static func renderClipboardScenes(to directory: URL) throws -> [URL] {
+    static func renderClipboardScenes(to directory: URL) async throws -> [URL] {
         struct Fixture: Encodable { let id: UUID; let copiedAt: Date; let content: ClipboardCapturedContent }
         func entry(_ content: ClipboardCapturedContent) throws -> ClipboardHistoryEntry {
             try PropertyListDecoder().decode(ClipboardHistoryEntry.self,
@@ -220,6 +220,13 @@ enum SettingsSnapshotRenderer {
                     panel.panel.appearance = NSAppearance(named: .darkAqua)
                     panel.panel.setContentSize(NSSize(width: width, height: 360))
                     guard let view = panel.panel.contentView else { throw SnapshotError.bitmapUnavailable }
+                    if scene == "image" {
+                        let preview = view.subviews.compactMap { $0 as? NSImageView }.first
+                        for _ in 0..<200 where preview?.image?.isTemplate != false {
+                            try await Task.sleep(for: .milliseconds(10))
+                        }
+                        guard preview?.image?.isTemplate == false else { throw SnapshotError.bitmapUnavailable }
+                    }
                     view.layoutSubtreeIfNeeded()
                     guard let bitmap = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { throw SnapshotError.bitmapUnavailable }
                     view.cacheDisplay(in: view.bounds, to: bitmap)

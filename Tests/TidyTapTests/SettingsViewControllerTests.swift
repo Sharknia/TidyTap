@@ -31,7 +31,51 @@ final class SettingsViewControllerTests: XCTestCase {
         XCTAssertTrue(panel.switchPane(.pinned)); XCTAssertEqual(panel.searchQuery, "pin")
     }
 
-    func testLibraryTabsDownsampleAndReuseThumbnailsForTheCurrentEntry() async throws {
+    func testLibraryTabsRemainResponsiveWhileRefreshWaitsForStoreLock() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("tidytap-refresh-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let router = try ClipboardLibraryRouter(root: root,
+            legacyDirectory: root.appendingPathComponent("legacy"), retention: 600,
+            maximumEntries: 10, maximumBytes: 10_000, maximumItemBytes: 1_000)
+        let store = try ClipboardLibraryHandle(router: router)
+        let history = try store.add(.text(plain: "History", rtf: nil, html: nil))
+        let pin = try store.add(.text(plain: "Pinned", rtf: nil, html: nil))
+        try store.setPinned(pin.id, pinned: true)
+        try store.recordOversizedCopy(changeCount: 42)
+        let snapshot = try store.snapshot()
+        let panel = ClipboardHistoryPanelController()
+        panel.updateEntries(snapshot)
+
+        let lock = open(root.appendingPathComponent("routing.lock").path, O_RDWR | O_CLOEXEC)
+        guard lock >= 0 else { return XCTFail("Could not open the routing lock") }
+        defer { close(lock) }
+        guard flock(lock, LOCK_EX) == 0 else { return XCTFail("Could not lock the test library") }
+        // Always release the lock, including when a regression blocks the main actor.
+        let unlock = Task.detached {
+            try? await Task.sleep(for: .seconds(2))
+            return flock(lock, LOCK_UN)
+        }
+        let clock = ContinuousClock()
+        let started = clock.now
+        let refresh = Task { try await store.snapshotForRefresh() }
+        try? await Task.sleep(for: .milliseconds(80))
+        for _ in 0..<10 {
+            XCTAssertTrue(panel.switchPane(.pinned))
+            XCTAssertEqual(panel.selectedEntry?.id, pin.id)
+            XCTAssertTrue(panel.switchPane(.history))
+            XCTAssertEqual(panel.sourcePosition(for: history.id).count, 2)
+        }
+        XCTAssertLessThan(started.duration(to: clock.now), .seconds(1))
+        unlock.cancel()
+        let released = await unlock.value
+        XCTAssertEqual(released, 0)
+
+        let refreshed = try await refresh.value
+        XCTAssertEqual(refreshed.snapshot, snapshot)
+        XCTAssertEqual(refreshed.oversizedCount, 42)
+    }
+
+    func testLibraryTabsDownsampleAndReuseImagesForTheCurrentEntry() async throws {
         func imageEntry(_ type: ClipboardImageType, width: Int, height: Int) throws -> ClipboardHistoryEntry {
             let bitmap = try XCTUnwrap(NSBitmapImageRep(
                 bitmapDataPlanes: nil, pixelsWide: width, pixelsHigh: height, bitsPerSample: 8,
@@ -52,33 +96,38 @@ final class SettingsViewControllerTests: XCTestCase {
         let view = try XCTUnwrap(panel.panel.contentView)
         view.layoutSubtreeIfNeeded()
         let list = try XCTUnwrap(view.subviews.compactMap { ($0 as? NSScrollView)?.documentView as? NSTableView }.first)
+        let preview = try XCTUnwrap(view.subviews.compactMap { $0 as? NSImageView }.first)
         func rowImage() -> NSImage? {
             (list.view(atColumn: 0, row: 0, makeIfNecessary: true) as? NSTableCellView)?.imageView?.image
         }
-        func thumbnail(width: Int, height: Int) async throws -> NSImage {
+        func waitForImage(width: Int, height: Int, image read: () -> NSImage?) async throws -> NSImage {
             for _ in 0..<200 {
-                if let image = rowImage(),
+                if let image = read(),
                    abs(image.size.width - CGFloat(width)) <= 1, abs(image.size.height - CGFloat(height)) <= 1 {
                     return image
                 }
                 try await Task.sleep(for: .milliseconds(10))
             }
-            return try XCTUnwrap(nil, "Expected a thumbnail near \(width)×\(height) pixels")
+            return try XCTUnwrap(nil, "Expected an image near \(width)×\(height) pixels")
         }
 
         XCTAssertNotNil(rowImage())
         XCTAssertTrue(panel.switchPane(.pinned))
-        let pinnedThumbnail = try await thumbnail(width: 26, height: 52)
+        let pinnedThumbnail = try await waitForImage(width: 26, height: 52, image: rowImage)
+        let pinnedPreview = try await waitForImage(width: 120, height: 240) { preview.image }
         XCTAssertEqual(panel.selectedEntry?.content, pin.content)
 
         XCTAssertTrue(panel.switchPane(.history))
-        let historyThumbnail = try await thumbnail(width: 52, height: 29)
+        let historyThumbnail = try await waitForImage(width: 52, height: 29, image: rowImage)
+        let historyPreview = try await waitForImage(width: 1024, height: 576) { preview.image }
         XCTAssertEqual(panel.selectedEntry?.content, history.content)
 
         XCTAssertTrue(panel.switchPane(.pinned))
         XCTAssertTrue(rowImage() === pinnedThumbnail)
+        XCTAssertTrue(preview.image === pinnedPreview)
         XCTAssertTrue(panel.switchPane(.history))
         XCTAssertTrue(rowImage() === historyThumbnail)
+        XCTAssertTrue(preview.image === historyPreview)
     }
 
     func testPinEditorRestoresFullDraftAndSelectsSavedPlainText() async throws {
@@ -988,7 +1037,7 @@ final class SettingsViewControllerTests: XCTestCase {
         service.stop()
     }
 
-    func testRenderClipboardHistoryPanelWithoutShowingIt() throws {
+    func testRenderClipboardHistoryPanelWithoutShowingIt() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("tidytap-panel-render-\(UUID())")
         defer { try? FileManager.default.removeItem(at: directory) }
         let store = try ClipboardHistoryStore(
@@ -1043,7 +1092,10 @@ final class SettingsViewControllerTests: XCTestCase {
         list.selectRowIndexes(IndexSet(integer: 1), byExtendingSelection: false)
         let imagePreview = try XCTUnwrap(view.subviews.compactMap { $0 as? NSImageView }.first)
         XCTAssertFalse(imagePreview.isHidden)
-        XCTAssertNotNil(imagePreview.image)
+        for _ in 0..<200 where imagePreview.image?.size != NSSize(width: 16, height: 16) {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(imagePreview.image?.size, NSSize(width: 16, height: 16))
         let imageBitmap = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: view.bounds))
         view.cacheDisplay(in: view.bounds, to: imageBitmap)
         let imageData = try XCTUnwrap(imageBitmap.representation(using: .png, properties: [:]))
@@ -1667,7 +1719,7 @@ final class SettingsViewControllerTests: XCTestCase {
         XCTAssertEqual(controller.settings, .defaults)
     }
 
-    func testRenderOfflineSnapshots() throws {
+    func testRenderOfflineSnapshots() async throws {
         let outputDirectory = ProcessInfo.processInfo.environment["TIDYTAP_SETTINGS_SNAPSHOT_DIR"]
             .map(URL.init(fileURLWithPath:))
             ?? FileManager.default.temporaryDirectory.appendingPathComponent("TidyTapSettingsSnapshots")
@@ -1677,7 +1729,7 @@ final class SettingsViewControllerTests: XCTestCase {
             try SettingsSnapshotRenderer.render(fixture, to: outputURL)
             XCTAssertTrue(FileManager.default.fileExists(atPath: outputURL.path))
         }
-        let scenes = try SettingsSnapshotRenderer.renderClipboardScenes(to: outputDirectory.appendingPathComponent("clipboard"))
+        let scenes = try await SettingsSnapshotRenderer.renderClipboardScenes(to: outputDirectory.appendingPathComponent("clipboard"))
         XCTAssertEqual(scenes.count, 20)
         XCTAssertTrue(scenes.allSatisfy { FileManager.default.fileExists(atPath: $0.path) })
     }

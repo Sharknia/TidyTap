@@ -1,4 +1,5 @@
 import AppKit
+import OSLog
 import CoreData
 import CloudKit
 import Sparkle
@@ -37,6 +38,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, SPUUpdaterDelegate {
     private var feedbackHostTermination: DispatchWorkItem?
     private var pendingPermissionSettingsOpen: TidyTapPendingPermissionSettingsOpen?
     private var clipboardLibraryHandle: ClipboardLibraryHandle?
+    private var clipboardRefreshTask: Task<Void, Never>?
+    private var clipboardRefreshRequested = false
     private var clipboardEditAccountPending = false
     private var clipboardHistoryPanel: ClipboardHistoryPanelController?
     private var clipboardPasteTarget: ClipboardPasteTarget?
@@ -146,7 +149,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, SPUUpdaterDelegate {
         if let observer = clipboardStoreObserver { NotificationCenter.default.removeObserver(observer) }
         if let observer = clipboardAccountObserver { NotificationCenter.default.removeObserver(observer) }
         clipboardSyncCoordinator?.onStateChange = nil
-        clipboardSyncCoordinator?.onLibraryChange = nil
     }
 
     private func configureClipboardSync() {
@@ -175,13 +177,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, SPUUpdaterDelegate {
                 if changed { self?.closeClipboardForAccountChange() }
                 self?.setClipboardEditAccountPending(false)
             }
-            coordinator.onLibraryChange = { [weak self] in
-                self?.clipboardHistoryChanged(Notification(name: TidyTapIPC.clipboardHistoryChanged))
-            }
             clipboardStoreObserver = NotificationCenter.default.addObserver(forName: .NSPersistentStoreRemoteChange,
-                object: nil, queue: nil) { [weak self] _ in
+                object: nil, queue: nil) { [weak self] notification in
+                    let changedURL = notification.userInfo?[NSPersistentStoreURLKey] as? URL
                     Task { @MainActor [weak self] in
-                        self?.clipboardHistoryChanged(Notification(name: TidyTapIPC.clipboardHistoryChanged))
+                        guard let self, let store = self.clipboardLibraryHandle else { return }
+                        if let changedURL {
+                            let currentURL = store.router.root.appendingPathComponent(store.route.folder)
+                                .appendingPathComponent(ClipboardLibraryStore.fileName)
+                            guard changedURL.standardizedFileURL == currentURL.standardizedFileURL else { return }
+                        }
+                        self.clipboardHistoryChanged(Notification(name: TidyTapIPC.clipboardHistoryChanged))
                     }
                 }
             clipboardAccountObserver = NotificationCenter.default.addObserver(forName: .CKAccountChanged,
@@ -430,14 +436,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate, SPUUpdaterDelegate {
     }
 
     @objc private func clipboardHistoryChanged(_ notification: Notification) {
+        guard clipboardHistoryPanel?.isVisible == true, clipboardLibraryHandle != nil else { return }
+        clipboardRefreshRequested = true
+        guard clipboardRefreshTask == nil else { return }
+        clipboardRefreshTask = Task { [weak self] in await self?.drainClipboardRefreshes() }
+    }
+
+    private func drainClipboardRefreshes() async {
+        defer { clipboardRefreshTask = nil }
+        while clipboardRefreshRequested {
+            clipboardRefreshRequested = false
+            await refreshVisibleClipboardHistory()
+        }
+    }
+
+    private func refreshVisibleClipboardHistory() async {
         guard let panel = clipboardHistoryPanel, panel.isVisible, let store = clipboardLibraryHandle else { return }
+        let revision = panel.libraryRevision
+        let started = ProcessInfo.processInfo.systemUptime
         do {
-            guard try store.router.currentRoute() == store.route else {
-                closeClipboardForAccountChange()
+            let result = try await store.snapshotForRefresh()
+            guard clipboardLibraryHandle === store, panel.isVisible else { return }
+            guard panel.libraryRevision == revision else {
+                clipboardRefreshRequested = true
                 return
             }
-            let latestCopyTooLarge = store.oversizedCopyChangeCount().map { $0 == NSPasteboard.general.changeCount } ?? false
-            panel.refreshPreservingSelection(try store.snapshot(), latestCopyTooLarge: latestCopyTooLarge)
+            let read = ProcessInfo.processInfo.systemUptime
+            let latestCopyTooLarge = result.oversizedCount.map { $0 == NSPasteboard.general.changeCount } ?? false
+            panel.refreshPreservingSelection(result.snapshot, latestCopyTooLarge: latestCopyTooLarge)
+            let readDuration = ClipboardHistoryDiagnostics.milliseconds(from: started, to: read)
+            let updateDuration = ClipboardHistoryDiagnostics.milliseconds(from: read)
+            ClipboardHistoryDiagnostics.log.notice("library_refresh read_ms=\(readDuration, privacy: .public) apply_ms=\(updateDuration, privacy: .public)")
+        } catch ClipboardLibraryStore.StoreError.staleRoute {
+            if clipboardLibraryHandle === store, panel.isVisible { closeClipboardForAccountChange() }
         } catch { }
     }
 
@@ -470,7 +501,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, SPUUpdaterDelegate {
                 maximumBytes: TidyTapClipboardPolicy.maximumBytes,
                 maximumItemBytes: TidyTapClipboardPolicy.maximumItemBytes
             )
-            let entries = try store.entries()
+            let snapshotStarted = ProcessInfo.processInfo.systemUptime
+            let snapshot = try store.snapshot()
+            let readDuration = ClipboardHistoryDiagnostics.milliseconds(from: snapshotStarted)
+            ClipboardHistoryDiagnostics.log.notice("library_open_snapshot ms=\(readDuration, privacy: .public)")
             let latestCopyTooLarge = store.oversizedCopyChangeCount()
                 .map { $0 == NSPasteboard.general.changeCount } ?? false
             let preferences = TidyTapPreferencesStore(defaults: launchSmoke?.makePreferences())
@@ -486,7 +520,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, SPUUpdaterDelegate {
             panel.setPreviousAttempt(lastClipboardPasteIssue.map { TidyTapStrings.clipboardPastePreviousAttempt(for: $0) })
             clipboardLibraryHandle = store
             let opened = panel.show(
-                snapshot: try store.snapshot(),
+                snapshot: snapshot,
                 displayID: displayID,
                 pasteFormattedByDefault: preferences.readRequest().settings.pasteFormattedTextByDefault,
                 latestCopyTooLarge: latestCopyTooLarge,
@@ -528,7 +562,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, SPUUpdaterDelegate {
                 }
             )
             if !opened { clipboardPasteTarget = nil; clipboardLibraryHandle = nil; showClipboardOpenError() }
-            launchSmoke?.report("clipboard-panel-visible=\(panel.isVisible) entries=\(entries.count) window=\(panel.panel.windowNumber)")
+            launchSmoke?.report("clipboard-panel-visible=\(panel.isVisible) entries=\(snapshot.historyOrder.count) window=\(panel.panel.windowNumber)")
         } catch {
             showClipboardOpenError()
         }

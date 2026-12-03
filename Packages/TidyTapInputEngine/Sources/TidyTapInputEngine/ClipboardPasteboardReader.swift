@@ -1,6 +1,6 @@
 import AppKit
 
-public enum ClipboardImageType: String, Codable, Hashable {
+public enum ClipboardImageType: String, Codable, Hashable, Sendable {
     case png
     case tiff
 
@@ -12,7 +12,7 @@ public enum ClipboardImageType: String, Codable, Hashable {
     }
 }
 
-public enum ClipboardCapturedContent: Codable, Hashable {
+public enum ClipboardCapturedContent: Codable, Hashable, Sendable {
     case text(plain: String, rtf: Data?, html: Data?)
     case image(data: Data, type: ClipboardImageType)
 }
